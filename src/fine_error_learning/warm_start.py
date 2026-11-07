@@ -39,6 +39,7 @@ class WarmStartState:
     act_nonopt_template: torch.Tensor  # [1, 7, 2] detached actuator constants
     heliostat_position: torch.Tensor  # [3] absolute ENU
     hel_dist_m: float                 # distance to the tower reference point [m]
+    predicted_flux_blur_sigma: float = 0.0
     on_target_fraction: float = float("nan")
     on_target_mean_error_m: float = float("nan")
 
@@ -130,6 +131,9 @@ def load_warm_start_state(
         act_nonopt_template=act_nonopt_template,
         heliostat_position=hel_pos,
         hel_dist_m=hel_dist_m,
+        predicted_flux_blur_sigma=float(
+            getattr(cfg, "PREDICTED_FLUX_BLUR_SIGMA", 0.0)
+        ),
     )
 
 

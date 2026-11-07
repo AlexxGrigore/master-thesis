@@ -306,6 +306,66 @@ def robust_reduce(
     )
 
 
+def robust_reduce_centered(
+    per_sample_loss: torch.Tensor,
+    mode: str = "l2",
+    delta_std: float = 1.5,
+) -> torch.Tensor:
+    """Robustly aggregate a per-sample loss with NO known physical zero.
+
+    This is used when no transferable absolute robust threshold is available.
+    ``robust_reduce_squared`` instead expects a squared residual with a known
+    physical unit and zero, such as squared target-plane metres.
+
+    Detached standardized residuals are used only to calculate robust sample
+    weights. The returned quantity is a weighted mean of the ORIGINAL losses,
+    so lowering every sample still gives a descent direction. Directly applying
+    a robust penalty to losses centered on their detached batch mean would be
+    wrong: in its quadratic region the centered gradients sum to zero.
+
+    Parameters
+    ----------
+    per_sample_loss : torch.Tensor
+        Per-sample loss, any sign/scale. Shape ``[N]``.
+    mode : str
+        ``"l2"``, ``"huber"``, ``"soft_l1"`` or ``"trimmed"``.
+    delta_std : float
+        Huber/soft-L1 transition point, in units of this batch's own
+        (detached) standard deviation.
+
+    Returns
+    -------
+    torch.Tensor
+        Robust weighted mean on the original loss scale.
+    """
+    if mode == "l2":
+        return per_sample_loss.mean()
+
+    if mode == "trimmed":
+        n_keep = max(1, int(round(per_sample_loss.numel() * 0.75)))
+        kept, _ = torch.topk(per_sample_loss, n_keep, largest=False)
+        return kept.mean()
+
+    detached = per_sample_loss.detach()
+    center = detached.median()
+    std = (detached - center).square().mean().sqrt().clamp(min=1e-8)
+    standardized = (detached - center) / std
+    d = float(delta_std)
+
+    if mode == "huber":
+        magnitude = standardized.abs().clamp_min(1e-12)
+        weights = torch.where(magnitude <= d, 1.0, d / magnitude)
+        return (weights * per_sample_loss).sum() / weights.sum().clamp_min(1e-12)
+
+    if mode == "soft_l1":
+        weights = 1.0 / torch.sqrt(1.0 + (standardized / d).square())
+        return (weights * per_sample_loss).sum() / weights.sum().clamp_min(1e-12)
+
+    raise ValueError(
+        f"Unknown reduction {mode!r}. Choose from 'l2', 'huber', 'soft_l1', 'trimmed'."
+    )
+
+
 def robust_reduce_squared(
     squared_residual: torch.Tensor,
     mode: str = "l2",
@@ -368,3 +428,134 @@ def robust_reduce_squared(
     raise ValueError(
         f"Unknown reduction {mode!r}. Choose from 'l2', 'huber', 'soft_l1', 'trimmed'."
     )
+
+
+class ComVectorAlignmentLoss:
+    """Wortberg's "Conventional 2" calibration objective (thesis eq. 4.26-4.28).
+
+    Both the prediction and the ground truth are reduced to a COM-VECTOR: the
+    vector from the heliostat's surface origin to a flux centre-of-mass on the
+    target. The loss is the squared deviation of their cosine similarity from 1,
+    averaged over samples:
+
+        L = mean_s ( cos(theta_s) - 1 )^2,
+        cos(theta_s) = <r_P,COM , r_G,COM> / (||r_P,COM|| ||r_G,COM||)
+
+    This is NOT the same objective as our ``focal_spot`` Stage-2 loss, which is a
+    squared Euclidean distance between the two centroid POSITIONS in metres. Two
+    differences matter when reproducing his numbers:
+
+    * Angular vs metric. Cosine similarity normalizes the heliostat-to-target
+      range away, so a given angular miss weighs the same at 60 m and at 250 m.
+      The metric loss weighs the far heliostat ~17x more (range squared).
+    * Curvature at the optimum. ``cos(theta) - 1 ~ -theta^2 / 2``, so his
+      per-sample loss grows as ``theta^4`` while ours grows as ``theta^2``. Near
+      convergence his gradient decays as ``theta^3`` against our ``theta``, which
+      makes the objective much flatter at the point where it matters. Set
+      ``power=1`` to get ``(1 - cos theta)``, which is quadratic in the angle
+      (equal to half the squared chord distance), and isolates the range
+      normalization from the flat-optimum effect.
+
+    Numerical note. ``1 - cos(theta)`` cannot be evaluated directly in float32
+    near alignment: at 1 mrad the true value is 5e-7 against a unit operand, so
+    the subtraction loses most of its significant digits (measured 10% error),
+    and at 0.1 mrad it underflows to exactly 0 -- no loss, no gradient, in the
+    regime calibration actually operates in. This class therefore uses the
+    algebraically identical half-squared-chord form
+
+        1 - cos(theta) = || u_P - u_G ||^2 / 2,   u = unit vectors
+
+    which is exact at small angles. The objective is unchanged; only its
+    evaluation is stable. Anyone reproducing the thesis from equation 4.26 as
+    written should expect the naive form to stall.
+
+    Parameters
+    ----------
+    power : int
+        ``2`` reproduces Wortberg exactly. ``1`` keeps the angular (range-free)
+        comparison but restores a quadratic optimum.
+
+    Returns
+    -------
+    torch.Tensor
+        Shape ``[N]`` — per-sample loss, unitless, with a physical zero.
+    """
+
+    def __init__(self, power: int = 2) -> None:
+        if power not in (1, 2):
+            raise ValueError(f"power must be 1 or 2, got {power}")
+        self.power = power
+
+    def __call__(
+        self,
+        predicted_centroids: torch.Tensor,
+        ground_truth_centroids: torch.Tensor,
+        origins: torch.Tensor,
+        device: torch.device,
+    ) -> torch.Tensor:
+        origins = origins[:, :3].to(device)
+        r_pred = predicted_centroids[:, :3].to(device) - origins
+        r_gt = ground_truth_centroids[:, :3].to(device) - origins
+
+        # 1 - cos(theta) via the half squared chord between unit vectors: exact
+        # where the direct subtraction cancels. See the numerical note above.
+        u_pred = torch.nn.functional.normalize(r_pred, dim=-1, eps=1e-12)
+        # The measured centroid is a fixed target, as in ForwardAimLoss.
+        u_gt = torch.nn.functional.normalize(r_gt, dim=-1, eps=1e-12).detach()
+        deviation = 0.5 * (u_pred - u_gt).square().sum(dim=-1)
+        return deviation.square() if self.power == 2 else deviation
+
+
+class ReflectionAxisAlignmentLoss:
+    """Wortberg's "Conventional 1" variant: predicted axis by reflection law.
+
+    Identical to :class:`ComVectorAlignmentLoss` on the ground-truth side (the
+    measured COM-vector), but the predicted side is the reflection axis derived
+    from the forward kinematics rather than from a ray-traced flux centroid, so
+    no ray tracing enters the loss. This is the closest analogue of our Stage-1
+    :class:`ForwardAimLoss`, which differs in two ways: it compares mirror
+    NORMALS (half the angle of the reflected beam) by squared chord distance,
+    which is quadratic in the angle, where this compares reflection AXES by
+    ``(cos - 1)^power``.
+
+    Returns
+    -------
+    torch.Tensor
+        Shape ``[N]`` — per-sample loss, unitless, with a physical zero.
+    """
+
+    _NORMAL_VEC = torch.tensor([0.0, -1.0, 0.0, 0.0])
+
+    def __init__(self, power: int = 2) -> None:
+        if power not in (1, 2):
+            raise ValueError(f"power must be 1 or 2, got {power}")
+        self.power = power
+
+    def __call__(
+        self,
+        motor_positions: torch.Tensor,
+        incident_rays: torch.Tensor,
+        aim_points: torch.Tensor,
+        origins: torch.Tensor,
+        kinematic,
+        device: torch.device,
+    ) -> torch.Tensor:
+        nv = self._NORMAL_VEC.to(device=device, dtype=torch.float32)
+        orientations = kinematic._compute_orientations_from_motor_positions(
+            motor_positions.to(device=device, dtype=torch.float32), device
+        )
+        n_fwd = torch.nn.functional.normalize((orientations @ nv)[:, :3], dim=-1)
+
+        # Reflection law: r = d - 2 (d . n) n, with d the incident direction.
+        d = torch.nn.functional.normalize(incident_rays[:, :3].to(device), dim=-1)
+        r_pred = torch.nn.functional.normalize(
+            d - 2.0 * (d * n_fwd).sum(dim=-1, keepdim=True) * n_fwd, dim=-1
+        )
+        r_gt = torch.nn.functional.normalize(
+            aim_points[:, :3].to(device) - origins[:, :3].to(device), dim=-1
+        ).detach()
+
+        # Half squared chord = 1 - cos(theta), stable at small angles (see the
+        # numerical note on ComVectorAlignmentLoss).
+        deviation = 0.5 * (r_pred - r_gt).square().sum(dim=-1)
+        return deviation.square() if self.power == 2 else deviation

@@ -14,3 +14,9 @@ logs/*
 **/*.pyo
 src/runtime_log.txt
 /mathias_results
+
+new_outputs/
+.claude/
+**/.DS_Store
+**/runtime_log.txt
+*.npz

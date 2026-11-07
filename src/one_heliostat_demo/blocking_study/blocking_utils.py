@@ -12,6 +12,7 @@ ONE active instance per heliostat row, so every function here works per sample.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import sys
 import pathlib
@@ -33,6 +34,22 @@ from brute_blocking import exact_blocking  # noqa: E402
 
 log = logging.getLogger(__name__)
 
+# Per-sample blocker geometry (blocked-sample modelling, blockmix_train.py arms E/F). When set,
+# ``aimed_neighbour_surfaces`` looks the sample up by its sun direction: samples that are not in
+# the table get NO blocking at all (returns None, callers trace without blocking); samples that
+# are get the usual aimed field with the listed rows replaced by exact orientations.
+# Key: ``sample_key(incident_ray_direction)``; value: {row index: 3x3 rotation tensor}.
+PER_SAMPLE_BLOCKERS: dict[str, dict[int, torch.Tensor]] | None = None
+# Optional per-sample aim points for individual rows (the neighbour is aimed by its own kinematics at
+# that point instead of the common aim point). Key: ``sample_key``; value: {row index: [x, y, z, 1] tensor}.
+PER_SAMPLE_AIMS: dict[str, dict[int, torch.Tensor]] | None = None
+
+
+def sample_key(incident_ray_direction: torch.Tensor) -> str:
+    """Stable per-sample key: the sun direction rounded to 1e-5."""
+    d = incident_ray_direction.reshape(-1)[:3].detach().cpu().tolist()
+    return "_".join(f"{v:.5f}" for v in d)
+
 
 def apply_stage1_checkpoint(kinematic, checkpoint_path, heliostat_id: str, device: torch.device) -> None:
     """Overwrite a kinematic's parameters in place with a trained Stage-1 checkpoint.
@@ -53,6 +70,48 @@ def apply_stage1_checkpoint(kinematic, checkpoint_path, heliostat_id: str, devic
     kinematic.actuators.optimizable_parameters.data.copy_(ckpt["act_angle"].to(device))
     kinematic.actuators.non_optimizable_parameters.data.copy_(ckpt["act_offset"].to(device))
     kinematic._base_position_deviation = ckpt["base_pos"].clone().to(device)
+
+
+def apply_stage2_json(kinematic, kinematic_parameters_json, hel_idx: int, device: torch.device) -> None:
+    """Overwrite one heliostat's row in place with a Stage-2 `kinematic_parameters.json`.
+
+    Stage-2 (`single_heliostat/train.py`) saves a different format than the
+    Stage-1 `.pt` checkpoints: named deviation categories for a SINGLE
+    heliostat, some as absolute deviations (`rotation_dev_rad`,
+    `translation_dev_m`, `base_position_dev_m` -- copy directly) and some as
+    DELTAS from whatever the actuator parameters were before Stage-2 started
+    (`actuator_angle_dev_rad`, `actuator_stroke_dev_m`, `actuator_offset_dev_m`,
+    `pivot_radius_dev_m` -- add to the CURRENT tensor values, which must
+    already be the ideal/nominal baseline Stage-2 trained from, i.e. call this
+    on a freshly loaded ideal scenario, before any other kinematic changes).
+
+    See `train.py`'s own `kin_params` dict (~line 3325) for the exact inverse
+    of this mapping.
+    """
+    import json
+
+    from artist.util import indices
+
+    d = json.loads(pathlib.Path(kinematic_parameters_json).read_text())
+    kinematic.rotation_deviation_parameters.data[hel_idx] = torch.tensor(d["rotation_dev_rad"], device=device)
+    kinematic.translation_deviation_parameters.data[hel_idx] = torch.tensor(d["translation_dev_m"], device=device)
+    if not hasattr(kinematic, "_base_position_deviation") or kinematic._base_position_deviation is None:
+        kinematic._base_position_deviation = torch.zeros(
+            kinematic.translation_deviation_parameters.shape[0], 3, device=device
+        )
+    kinematic._base_position_deviation[hel_idx] = torch.tensor(d["base_position_dev_m"], device=device)
+    kinematic.actuators.optimizable_parameters.data[hel_idx, indices.actuator_initial_angle, :] += torch.tensor(
+        d["actuator_angle_dev_rad"], device=device
+    )
+    kinematic.actuators.optimizable_parameters.data[
+        hel_idx, indices.actuator_initial_stroke_length, :
+    ] += torch.tensor(d["actuator_stroke_dev_m"], device=device)
+    kinematic.actuators.non_optimizable_parameters.data[hel_idx, indices.actuator_offset, :] += torch.tensor(
+        d["actuator_offset_dev_m"], device=device
+    )
+    kinematic.actuators.non_optimizable_parameters.data[hel_idx, indices.actuator_pivot_radius, :] += torch.tensor(
+        d["pivot_radius_dev_m"], device=device
+    )
 
 
 def one_hot_mask(index: int, count: int, size: int, device: torch.device) -> torch.Tensor:
@@ -119,6 +178,33 @@ def blocker_rotation_for_sun(incident_ray_direction: torch.Tensor, tilt: float) 
     return rotation_about_axis(tilt_axis, float(tilt) * np.pi / 2.0) @ r_vertical
 
 
+def blocker_rotation_facing_direction(direction: torch.Tensor, tilt: float) -> torch.Tensor:
+    """Like ``blocker_rotation_for_sun``, but faces an arbitrary horizontal
+    direction instead of deriving it from the sun's azimuth.
+
+    ``blocker_rotation_for_sun``'s "vertical" pose rotates with the sun
+    position, so its face-on/edge-on angle to whatever ray path it's
+    supposed to block can swing wildly across a sun sweep -- e.g. BA72's
+    fixed reflected-ray path to the tower ended up almost exactly edge-on
+    (~88.5 deg off face-on) to a "vertical, max-block" AZ70/AZ71 at one sun
+    sample, producing almost no blocking despite the nominally worst-case
+    pose. Passing the STUDIED heliostat's own (sun-independent) line of
+    sight to the target here keeps the blocker face-on to the ray path it's
+    actually meant to intercept, regardless of sun position.
+    """
+    d3 = direction[:3].detach().cpu() if torch.is_tensor(direction) else torch.as_tensor(direction[:3], dtype=torch.float)
+    horiz = d3[:2]
+    n_vertical = torch.tensor([horiz[0], horiz[1], 0.0]) / torch.norm(horiz)
+    n_horizontal = torch.tensor([0.0, 0.0, 1.0])
+    up = torch.tensor([0.0, 0.0, 1.0])
+    x_w = torch.linalg.cross(up, n_vertical)
+    x_w = x_w / x_w.norm()
+    r_vertical = torch.stack([x_w, up, n_vertical], dim=1)
+    tilt_axis = torch.linalg.cross(n_vertical, n_horizontal)
+    tilt_axis = tilt_axis / tilt_axis.norm()
+    return rotation_about_axis(tilt_axis, float(tilt) * np.pi / 2.0) @ r_vertical
+
+
 def aimed_neighbour_surfaces(
     heliostat_group,
     scenario,
@@ -128,6 +214,9 @@ def aimed_neighbour_surfaces(
     target_index_override: int | None = None,
     fixed_tilt_rows: list[int] | None = None,
     fixed_tilt: float | None = None,
+    random_mix_rows: list[int] | None = None,
+    random_mix_seed: int = 0,
+    row_aim_points: dict[int, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """World-coordinate surface points of every heliostat in the group, aimed.
 
@@ -151,8 +240,30 @@ def aimed_neighbour_surfaces(
     reproduce EXACTLY the occlusion geometry a controlled dataset was
     generated with, not the field's natural blocking. Both args or neither.
 
-    Returns ``[number_of_heliostats, number_of_surface_points, 4]``.
+    ``random_mix_rows`` + ``random_mix_seed``: for each of these rows,
+    independently and reproducibly (hashed from the sample's own sun
+    direction + row + seed, so the same real sample always gets the same
+    draw, but different samples draw independently) choose EITHER horizontal
+    (tilt=1.0, no blocking from that row) OR whatever ``target_index_override``
+    /natural-aim already computed for that row (typically "aimed at target",
+    e.g. the receiver). Models genuine per-sample uncertainty about a real
+    neighbour's actual historical pose, as a hedge between two named
+    hypotheses. Applied AFTER ``fixed_tilt_rows`` (rows should not appear in
+    both).
+
+    ``row_aim_points`` (or ``PER_SAMPLE_AIMS`` for this sample): these rows are aimed by their own
+    kinematics at their own point (e.g. another target) instead of the common aim point.
+
+    Returns ``[number_of_heliostats, number_of_surface_points, 4]``, or None when
+    ``PER_SAMPLE_BLOCKERS`` is set and this sample is not in it (no blocking).
     """
+    if row_aim_points is None and PER_SAMPLE_AIMS is not None:
+        row_aim_points = PER_SAMPLE_AIMS.get(sample_key(incident_ray_direction))
+    per_sample = None
+    if PER_SAMPLE_BLOCKERS is not None:
+        per_sample = PER_SAMPLE_BLOCKERS.get(sample_key(incident_ray_direction))
+        if per_sample is None:
+            return None
     n_hel = heliostat_group.number_of_heliostats
     aim_index = target_area_index if target_index_override is None else target_index_override
     aim_point = scenario.solar_tower.get_centers_of_target_areas(
@@ -160,10 +271,13 @@ def aimed_neighbour_surfaces(
         device=device,
     )[0]
     mask = torch.ones(n_hel, dtype=torch.long, device=device)
+    aim_points = aim_point.expand(n_hel, -1).clone()
+    for row, point in (row_aim_points or {}).items():
+        aim_points[int(row)] = torch.as_tensor(point, dtype=aim_points.dtype, device=device).view(-1)[:4]
     with torch.no_grad():
         heliostat_group.activate_heliostats(active_heliostats_mask=mask, device=device)
         heliostat_group.align_surfaces_with_incident_ray_directions(
-            aim_points=aim_point.expand(n_hel, -1),
+            aim_points=aim_points,
             incident_ray_directions=incident_ray_direction.expand(n_hel, -1),
             active_heliostats_mask=mask,
             device=device,
@@ -172,6 +286,18 @@ def aimed_neighbour_surfaces(
     if fixed_tilt_rows:
         rotation = blocker_rotation_for_sun(incident_ray_direction, fixed_tilt)
         for row in fixed_tilt_rows:
+            surfaces[row] = manually_rotated_surfaces(heliostat_group, row, rotation).to(device)
+    if random_mix_rows:
+        d3 = incident_ray_direction[:3].detach().cpu()
+        horizontal_rotation = blocker_rotation_for_sun(incident_ray_direction, 1.0)
+        for row in random_mix_rows:
+            key = f"{round(float(d3[0]), 6)}_{round(float(d3[1]), 6)}_{round(float(d3[2]), 6)}_{row}_{random_mix_seed}"
+            digest = hashlib.md5(key.encode()).hexdigest()
+            if int(digest, 16) % 2 == 0:
+                surfaces[row] = manually_rotated_surfaces(heliostat_group, row, horizontal_rotation).to(device)
+            # else: leave as already aimed above (natural target or target_index_override)
+    if per_sample:
+        for row, rotation in per_sample.items():
             surfaces[row] = manually_rotated_surfaces(heliostat_group, row, rotation).to(device)
     return surfaces
 
@@ -190,6 +316,8 @@ def forward_pass_blocking(
     target_index_override: int | None = None,
     fixed_tilt_rows: list[int] | None = None,
     fixed_tilt: float | None = None,
+    random_mix_rows: list[int] | None = None,
+    random_mix_seed: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, list[float]]:
     """Per-sample forward pass with blocking ON for one heliostat of a group.
 
@@ -231,6 +359,7 @@ def forward_pass_blocking(
             heliostat_group, scenario, incident_rays[i], int(tgt.item()), device,
             target_index_override=target_index_override,
             fixed_tilt_rows=fixed_tilt_rows, fixed_tilt=fixed_tilt,
+            random_mix_rows=random_mix_rows, random_mix_seed=random_mix_seed,
         )
 
         mask = one_hot_mask(heliostat_index, 1, n_hel, device)
@@ -264,15 +393,22 @@ def forward_pass_blocking(
             batch_size=1,
             random_seed=random_seed,
         )
-        ray_tracer.blocking_active = True
-        ray_tracer.blocking_heliostat_surfaces_active = surfaces
-        with exact_blocking():
-            flux, _, _, blocking_factor = ray_tracer.trace_rays(
-                incident_ray_directions=sun,
-                active_heliostats_mask=mask,
-                target_area_indices=tgt,
-                device=device,
+        if surfaces is None:  # PER_SAMPLE_BLOCKERS: this sample is not blocked
+            flux, _, _, _ = ray_tracer.trace_rays(
+                incident_ray_directions=sun, active_heliostats_mask=mask,
+                target_area_indices=tgt, device=device,
             )
+            blocking_factor = torch.ones(1)
+        else:
+            ray_tracer.blocking_active = True
+            ray_tracer.blocking_heliostat_surfaces_active = surfaces
+            with exact_blocking():
+                flux, _, _, blocking_factor = ray_tracer.trace_rays(
+                    incident_ray_directions=sun,
+                    active_heliostats_mask=mask,
+                    target_area_indices=tgt,
+                    device=device,
+                )
         bitmap_resolution = ray_tracer.bitmap_resolution
         fluxes.append(flux[0])
         blocked.append(float(1.0 - blocking_factor.item()))

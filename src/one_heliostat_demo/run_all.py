@@ -197,6 +197,16 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--surface-points", type=int, default=None,
                    help="Override cfg.SURFACE_POINTS_PER_FACET (default: 25 -> 25x25 pts/facet). "
                         "Cost scales with the square: 100 is 16x the ray-tracing work of 25.")
+    p.add_argument("--evaluation-rays", type=int, default=None,
+                   help="Override rays per surface point for pre/post-training test evaluation.")
+    p.add_argument("--predicted-flux-blur-sigma", type=float, default=None,
+                   help="Before predicted-flux centroid extraction: peak-normalize, "
+                        "Gaussian-blur by this sigma in pixels, then peak-normalize again.")
+    p.add_argument("--sunshape-mrad", type=float, default=None,
+                   help="Override the scenario's default sunshape std (mrad) used for ray "
+                        "tracing / flux rendering. Use a heliostat's own calibrated value "
+                        "(see sunshape_ideal_aim_calibration scripts) on real data, or "
+                        "predicted flux plots render misleadingly tight vs the default 2.09 mrad.")
     p.add_argument("--stage1-loss", choices=["motor_steps", "motor_mse", "normal_mrad"], default=None,
                    help="Stage 1 loss: 'motor_steps' (increment-normalized motor steps, "
                         "no angle conversion, default), 'motor_mse' (AlignmentLoss, angle space), "
@@ -212,10 +222,18 @@ def _parse_args() -> argparse.Namespace:
                    help="delta in mrad for --stage1-reduction huber/soft_l1 (cfg.STAGE1_HUBER_DELTA)")
     p.add_argument("--trim-fraction", type=float, default=None,
                    help="fraction discarded by --stage1-reduction trimmed (cfg.STAGE1_TRIM_FRACTION)")
-    p.add_argument("--stage2-loss", choices=["focal_spot", "contour"], default=None,
+    p.add_argument(
+        "--stage2-loss",
+        choices=[
+            "focal_spot", "contour", "hybrid", "pixel", "pixel_hybrid",
+            "ot", "projection", "com_vector",
+        ],
+        default=None,
                    help="Stage 2 loss: 'focal_spot' (predicted-flux COM vs c_gt, "
-                        "default) or 'contour' (Wortberg upper-contour loss on the "
-                        "measured flux images; overrides cfg.STAGE2_LOSS)")
+                        "default), contour/pixel/OT variants, 'projection' "
+                        "(multi-scale cumulative projection loss), or 'com_vector' "
+                        "(Wortberg Conventional 2, angular; overrides "
+                        "cfg.STAGE2_LOSS)")
     p.add_argument("--stage2-param-set", choices=["all", "orientation_only"], default=None,
                    help="Which parameters Stage 2 may move: 'all' (default, incl. "
                         "translation/base/offset/pivot — the only stage that trains "
@@ -338,6 +356,10 @@ def main() -> None:
         cfg.STAGE2_EPOCHS = args.stage2_epochs
     if args.surface_points is not None:
         cfg.SURFACE_POINTS_PER_FACET = args.surface_points
+    if args.evaluation_rays is not None:
+        cfg.DISPLAY_RAYS = args.evaluation_rays
+    if args.predicted_flux_blur_sigma is not None:
+        cfg.PREDICTED_FLUX_BLUR_SIGMA = args.predicted_flux_blur_sigma
     if args.stage1_loss is not None:
         cfg.STAGE1_LOSS = args.stage1_loss
     if args.stage1_reduction is not None:
@@ -404,6 +426,7 @@ def main() -> None:
     log.info(f"Train size       : {cfg.SPLITTER_TRAIN_SIZE}")
     log.info(f"Val/test size    : {cfg.SPLITTER_VAL_SIZE}")
     log.info(f"Swap val/test    : {cfg.SWAP_VAL_TEST}")
+    log.info(f"Pred flux blur   : {cfg.PREDICTED_FLUX_BLUR_SIGMA} px")
     if args.skip_dataset_gen:
         log.info(f"Dataset dir      : {cfg.SYNTHETIC_DATASET_DIR}")
 
@@ -477,6 +500,7 @@ def main() -> None:
                     skip_stage2=args.skip_stage2,
                     stage1_checkpoint=s1_ckpt,
                     make_plots=not args.no_plots,
+                    sunshape_std_mrad=args.sunshape_mrad,
                 )
 
                 elapsed_min = (time.time() - t_hel) / 60.0

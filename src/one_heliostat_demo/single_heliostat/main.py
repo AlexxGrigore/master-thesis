@@ -89,10 +89,18 @@ def _parse_args() -> argparse.Namespace:
                    help="Override cfg.STAGE1_EPOCHS (default: 20)")
     p.add_argument("--stage2-epochs", type=int, default=None,
                    help="Override cfg.STAGE2_EPOCHS")
-    p.add_argument("--stage2-loss", choices=["focal_spot", "contour"], default=None,
+    p.add_argument("--stage2-loss",
+                   choices=["focal_spot", "contour", "hybrid", "pixel", "pixel_hybrid", "ot",
+                            "projection", "com_vector"],
+                   default=None,
                    help="Stage 2 loss: 'focal_spot' (predicted-flux COM vs c_gt, "
-                        "default) or 'contour' (Wortberg upper-contour loss on the "
-                        "measured flux images; overrides cfg.STAGE2_LOSS)")
+                        "default), 'contour' (Wortberg upper-contour loss), 'hybrid' "
+                        "(focal_spot + contour blend), 'pixel' (whole-image MSE), "
+                        "'pixel_hybrid' (focal_spot + pixel blend), 'ot' (Sinkhorn "
+                        "optimal transport), or 'projection' (linear-time multi-scale "
+                        "cumulative projections + pixel pyramid), or 'com_vector' "
+                        "(Wortberg Conventional 2: the same traced centroid compared "
+                        "as an angle, not in metres; overrides cfg.STAGE2_LOSS)")
     p.add_argument("--stage1-trail-plots", action="store_true",
                    help="Capture ray-traced trail snapshots every epoch during "
                         "Stage 1 (for the trail plots / flux GIF). Off by default: "
@@ -112,6 +120,34 @@ def _parse_args() -> argparse.Namespace:
                    help="Disable the Kabsch geometric initialization before Stage 1 "
                         "(overrides cfg.GEOMETRIC_INIT). Use to reproduce the old "
                         "start-from-nominal behaviour.")
+    p.add_argument("--surface-points-per-facet", type=int, default=None,
+                   help="Overrides cfg.SURFACE_POINTS_PER_FACET (deflectometry surface "
+                        "discretization). Only affects Stage 2 / ray-traced evaluation -- "
+                        "Stage 1 (ForwardAimLoss) never invokes the ray tracer.")
+    p.add_argument("--predicted-flux-blur-sigma", type=float, default=None,
+                   help="Overrides cfg.PREDICTED_FLUX_BLUR_SIGMA (Gaussian blur, in px, "
+                        "applied to the predicted flux before centroid extraction / "
+                        "image-based Stage-2 losses).")
+    p.add_argument("--contour-reduction", choices=["l2", "huber", "soft_l1", "trimmed"], default=None,
+                   help="Overrides cfg.CONTOUR_REDUCTION: robust aggregation of the "
+                        "per-sample contour loss (robust_reduce_centered -- see "
+                        "loss_functions_ext.py). 'l2' (default) is a plain mean.")
+    p.add_argument("--ot-reduction", choices=["l2", "huber", "soft_l1", "trimmed"], default=None,
+                   help="Overrides cfg.OT_REDUCTION: robust aggregation of the "
+                        "per-sample OT loss (robust_reduce_centered -- see "
+                        "loss_functions_ext.py). 'l2' (default) is a plain mean.")
+    p.add_argument("--sunshape-mrad", type=float, default=None,
+                   help="Override the scenario's default sunshape std (mrad) used for "
+                        "ray tracing. The scenario default is often an uncalibrated "
+                        "generic value (2.09 mrad); pass a heliostat-specific calibrated "
+                        "value (see sunshape_ideal_aim_calibration scripts) on real data, "
+                        "or predicted spot WIDTH is systematically wrong regardless of "
+                        "kinematic fit -- a real confound for any shape-aware Stage-2 loss "
+                        "(contour/ot/projection). Matches run_all.py's --sunshape-mrad.")
+    p.add_argument("--projection-forward-aim-weight", type=float, default=None,
+                   help="Overrides cfg.PROJECTION_FORWARD_AIM_WEIGHT: mixing weight on "
+                        "the ForwardAimLoss anchor blended into the projection loss "
+                        "(default 0.1). Set to 0 to use the projection loss alone.")
 
     return p.parse_args()
 
@@ -183,6 +219,16 @@ def main() -> None:
         cfg.AUTO_MOTOR_OFFSET_MODE = args.motor_offset_mode
     if args.geometric_init is False:
         cfg.GEOMETRIC_INIT = False
+    if args.surface_points_per_facet is not None:
+        cfg.SURFACE_POINTS_PER_FACET = args.surface_points_per_facet
+    if args.predicted_flux_blur_sigma is not None:
+        cfg.PREDICTED_FLUX_BLUR_SIGMA = args.predicted_flux_blur_sigma
+    if args.contour_reduction is not None:
+        cfg.CONTOUR_REDUCTION = args.contour_reduction
+    if args.ot_reduction is not None:
+        cfg.OT_REDUCTION = args.ot_reduction
+    if args.projection_forward_aim_weight is not None:
+        cfg.PROJECTION_FORWARD_AIM_WEIGHT = args.projection_forward_aim_weight
 
     # Real-data mode never needs a generation step.
     if cfg.DATA_MODE == "real":
@@ -292,6 +338,7 @@ def main() -> None:
             device=device,
             skip_stage2=args.skip_stage2,
             stage1_checkpoint=args.stage1_checkpoint,
+            sunshape_std_mrad=args.sunshape_mrad,
         )
 
     _print_summary(results)

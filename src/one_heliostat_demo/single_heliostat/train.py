@@ -27,9 +27,11 @@ Saves to output_dir/:
 import csv
 import json
 import logging
+import math
 import pathlib
 import sys
 import time
+from functools import lru_cache
 
 import h5py
 import matplotlib.gridspec as mgridspec
@@ -59,15 +61,25 @@ from artist_extensions.contour_loss import (
     WortbergContourLoss,
     build_contour_ground_truth,
 )
+from artist_extensions.ot_loss import SinkhornOTLoss
+from artist_extensions.projection_loss import MultiScaleProjectionLoss
 from artist_extensions.loss_functions_ext import (
     AlignmentLoss,
+    ComVectorAlignmentLoss,
     ForwardAimLoss,
     MotorStepLoss,
     NormalAlignmentLoss,
     robust_reduce,
+    robust_reduce_centered,
     robust_reduce_squared,
 )
-from utils.synth_data import _forward_pass, SyntheticDatasetParser
+from fine_error_learning.pipeline import preprocess_predicted_flux
+from utils.synth_data import (
+    _forward_pass,
+    SyntheticDatasetParser,
+    apply_perturbations,
+    reset_perturbations,
+)
 
 log = logging.getLogger(__name__)
 
@@ -162,19 +174,19 @@ def _load_split_real(
     paint_split is the PAINT convention name: "train", "validation", or "test".
     Returns the same 6-tuple as _load_split, or None if the heliostat is absent.
     """
-    from utils.evaluation import build_heliostat_data_mapping
     from artist.io.paint_calibration_parser import PaintCalibrationDataParser
 
-    full_mapping = build_heliostat_data_mapping(
-        pathlib.Path(cfg.BENCHMARK_CSV),
-        pathlib.Path(cfg.CALIBRATION_DIR),
-        pathlib.Path(cfg.REAL_FLUX_DIR),
+    mapping_by_id = _paint_mapping_by_id(
+        str(pathlib.Path(cfg.BENCHMARK_CSV)),
+        str(pathlib.Path(cfg.CALIBRATION_DIR)),
+        str(pathlib.Path(cfg.REAL_FLUX_DIR)),
         paint_split,
     )
-    hel_mapping = [(h, c, f) for h, c, f in full_mapping if h == heliostat_id]
-    if not hel_mapping:
+    item = mapping_by_id.get(heliostat_id)
+    if item is None:
         log.warning(f"  {heliostat_id} not found in PAINT {paint_split} split")
         return None
+    hel_mapping = [(heliostat_id, item[0], item[1])]
 
     # Optional single-target restriction: keep only calibration samples whose
     # target_name matches cfg.TARGET_FILTER (drops the others, keeping cal/flux
@@ -208,6 +220,28 @@ def _load_split_real(
         scenario=scenario,
         device=device,
     )
+
+
+@lru_cache(maxsize=6)
+def _paint_mapping_by_id(
+    benchmark_csv: str,
+    calibration_dir: str,
+    flux_dir: str,
+    split: str,
+) -> dict[str, tuple[list[pathlib.Path], list[pathlib.Path]]]:
+    """Build and index each PAINT split once for a multi-heliostat process."""
+    from utils.evaluation import build_heliostat_data_mapping
+
+    full_mapping = build_heliostat_data_mapping(
+        pathlib.Path(benchmark_csv),
+        pathlib.Path(calibration_dir),
+        pathlib.Path(flux_dir),
+        split,
+    )
+    return {
+        heliostat_id: (calibration_paths, flux_paths)
+        for heliostat_id, calibration_paths, flux_paths in full_mapping
+    }
 
 
 def _pool_and_split(
@@ -608,6 +642,97 @@ def _direction_error_mrad(kinematic, hg, motor_positions, incident_rays,
         return (torch.atan2(cross_norm, dot) * 1000.0).cpu().numpy()
 
 
+def _snapshot_kinematic(kinematic) -> dict:
+    """Clone every parameter apply_perturbations() touches, for later restore."""
+    snap = {
+        "rotation": kinematic.rotation_deviation_parameters.data.clone(),
+        "actuator_angle": kinematic.actuators.optimizable_parameters.data[
+            :, indices.actuator_initial_angle, :
+        ].clone(),
+        "actuator_stroke": kinematic.actuators.optimizable_parameters.data[
+            :, indices.actuator_initial_stroke_length, :
+        ].clone(),
+        "actuator_offset": kinematic.actuators.non_optimizable_parameters.data[
+            :, indices.actuator_offset, :
+        ].clone(),
+        "translation": kinematic.translation_deviation_parameters.data.clone(),
+        "base_position": (
+            kinematic._base_position_deviation.detach().clone()
+            if hasattr(kinematic, "_base_position_deviation") else None
+        ),
+        # The WHOLE actuator tensors too: Stage 2 also trains parameters that
+        # apply_perturbations() never touches (e.g. the pivot radius). Restoring only the
+        # perturbed slices left those at their FITTED values inside the "ground truth" of
+        # _true_axis_error_mrad (AA30: logged 4.6 mrad after Stage 2 vs the correct 0.83).
+        "actuator_opt_full": kinematic.actuators.optimizable_parameters.data.clone(),
+        "actuator_nonopt_full": kinematic.actuators.non_optimizable_parameters.data.clone(),
+    }
+    return snap
+
+
+def _restore_kinematic(kinematic, snap: dict) -> None:
+    """Inverse of _snapshot_kinematic (reset_perturbations' fields plus the full actuators)."""
+    reset_perturbations(kinematic, snap)
+    kinematic.actuators.optimizable_parameters.data.copy_(snap["actuator_opt_full"])
+    kinematic.actuators.non_optimizable_parameters.data.copy_(snap["actuator_nonopt_full"])
+
+
+def _true_axis_error_mrad(kinematic, hg, motor_positions, incident_rays,
+                          active_mask, base_pos_dev, nominal_snapshot,
+                          pert_tensors, device):
+    """Wortberg's tracking error theta(r_G, r_P) [mrad], per sample.
+
+    The angle between the beam the FITTED kinematics reflect and the beam the
+    GROUND-TRUTH kinematics reflect, both at the recorded motors. Unlike
+    _direction_error_mrad, this never references the measured centroid c_gt, so
+    it is zero at the true parameters. On a real (deflectometry) surface c_gt is
+    displaced off the reflection axis by the surface itself, which biases any
+    c_gt-referenced metric at truth; this one is immune to that.
+
+    Synthetic data only: it needs the GT perturbations and the nominal parameter
+    values the dataset was generated from. Returns None when either is missing.
+    """
+    if pert_tensors is None or nominal_snapshot is None:
+        return None
+
+    with torch.no_grad():
+        hg.activate_heliostats(active_heliostats_mask=active_mask, device=device)
+        rep = base_pos_dev.repeat_interleave(active_mask, dim=0)
+        pad = torch.zeros(rep.shape[0], 1, device=device)
+        origins_dev = torch.cat([rep, pad], dim=1)
+        kinematic.active_heliostat_positions = (
+            kinematic.active_heliostat_positions + origins_dev
+        )
+        d_in = torch.nn.functional.normalize(incident_rays[:, :3].to(device), dim=-1)
+
+        def _reflected():
+            n = _concentrator_normal_from_motors(kinematic, motor_positions, device)
+            return torch.nn.functional.normalize(
+                d_in - 2 * (d_in * n).sum(-1, keepdim=True) * n, dim=-1
+            )
+
+        r_pred = _reflected()
+
+        # Ground truth = the nominal parameters the dataset was generated from,
+        # plus the GT perturbations. Swap them in, measure, swap back.
+        fitted = _snapshot_kinematic(kinematic)
+        _restore_kinematic(kinematic, nominal_snapshot)
+        pert_snap = apply_perturbations(kinematic, pert_tensors, device)
+        hg.activate_heliostats(active_heliostats_mask=active_mask, device=device)
+        kinematic.active_heliostat_positions = (
+            kinematic.active_heliostat_positions + origins_dev
+        )
+        r_gt = _reflected()
+        reset_perturbations(kinematic, pert_snap)
+        _restore_kinematic(kinematic, fitted)
+
+        # atan2 in float64 for the same small-angle conditioning reason as above.
+        a, b = r_pred.double(), r_gt.double()
+        cross_norm = torch.linalg.cross(a, b, dim=-1).norm(dim=-1)
+        dot = (a * b).sum(-1)
+        return (torch.atan2(cross_norm, dot) * 1000.0).cpu().numpy()
+
+
 def _geometric_init(kinematic, hg, train_motor_pos, train_rays, train_centroids,
                     train_active_mask, base_pos_dev, cfg, device):
     """Seed the Stage-1 orientation parameters from a closed-form mount-misorientation
@@ -703,7 +828,8 @@ def _blocker_target_override(cfg, scenario) -> int | None:
 def _eval_test(scenario, hg, test_rays, test_active_mask, test_target_mask,
                test_centroids, test_motor_pos, hel_dist_m: float, cfg, device, label: str,
                hel_idx: int = 0, blocking: bool = False,
-               fixed_tilt_rows: list | None = None, fixed_tilt: float | None = None):
+               fixed_tilt_rows: list | None = None, fixed_tilt: float | None = None,
+               nominal_snapshot: dict | None = None, pert_tensors: dict | None = None):
     """Forward-pass test set, return eval dict with flux, per-sample errs, label.
 
     Centre-free evaluation: orient the heliostat from the recorded GT motors
@@ -716,8 +842,15 @@ def _eval_test(scenario, hg, test_rays, test_active_mask, test_target_mask,
       (canting/shape) spread.
     * ``errs_direction_mrad`` — the DIRECTION-ONLY pointing error: angle between
       the reflected beam direction (kinematic normal only) and the direction to
-      c_gt. EXCLUDES surface effects; this is the metric used by the DLR/Wortberg
-      pointing-accuracy comparison.
+      c_gt. EXCLUDES surface effects.
+    * ``errs_true_axis_mrad`` — Wortberg's tracking error theta(r_G, r_P): angle
+      between the FITTED and the GROUND-TRUTH reflected beam. Synthetic data only
+      (needs pert_tensors + nominal_snapshot), None otherwise.
+
+    NOTE both of the first two metrics are referenced to the MEASURED centroid
+    c_gt, so neither is zero at the true parameters: a real surface displaces the
+    flux COM off the reflection axis. Only ``errs_true_axis_mrad`` is unbiased at
+    truth, so prefer it whenever it is available.
     """
     old_n_rays = scenario.light_sources.light_source_list[0].number_of_rays
     scenario.set_number_of_rays(cfg.DISPLAY_RAYS)
@@ -743,6 +876,26 @@ def _eval_test(scenario, hg, test_rays, test_active_mask, test_target_mask,
 
     scenario.set_number_of_rays(old_n_rays)
 
+    # Match FEL evaluation: peak-normalize -> Gaussian blur -> peak-normalize,
+    # then extract the centroid from that processed predicted image.
+    pred_flux = preprocess_predicted_flux(
+        pred_flux,
+        float(getattr(cfg, "PREDICTED_FLUX_BLUR_SIGMA", 0.0)),
+        int(getattr(cfg, "PREDICTED_FLUX_DENOISE_ROUNDS", 0)),
+    )
+    pred_bitmap_coords = get_center_of_mass(bitmaps=pred_flux, device=device)
+    pred_cents = bitmap_coordinates_to_target_coordinates(
+        bitmap_coordinates=pred_bitmap_coords,
+        bitmap_resolution=torch.tensor(
+            [pred_flux.shape[-1], pred_flux.shape[-2]],
+            device=device,
+            dtype=torch.int64,
+        ),
+        solar_tower=scenario.solar_tower,
+        target_area_indices=test_target_mask,
+        device=device,
+    )
+
     # Metric 1 — ray-traced focal-spot centroid landing error (includes surface).
     errs_centroid_mrad = (
         torch.norm(pred_cents[:, :3] - test_centroids[:, :3], dim=1) / hel_dist_m * 1000
@@ -755,10 +908,23 @@ def _eval_test(scenario, hg, test_rays, test_active_mask, test_target_mask,
         test_active_mask, bpd, device,
     )
 
+    # Metric 3 — true-axis tracking error vs the GT kinematics (synthetic only).
+    errs_true_axis_mrad = _true_axis_error_mrad(
+        kinematic, hg, test_motor_pos, test_rays, test_active_mask, bpd,
+        nominal_snapshot, pert_tensors, device,
+    )
+
+    _true_axis_msg = (
+        ""
+        if errs_true_axis_mrad is None else
+        f"  |  true-axis mean={errs_true_axis_mrad.mean():.4f} "
+        f"median={float(np.median(errs_true_axis_mrad)):.4f} mrad"
+    )
     log.info(
         f"Eval [{label}]: "
         f"centroid mean={errs_centroid_mrad.mean():.4f} median={float(np.median(errs_centroid_mrad)):.4f} mrad  |  "
         f"direction mean={errs_direction_mrad.mean():.4f} median={float(np.median(errs_direction_mrad)):.4f} mrad"
+        + _true_axis_msg
     )
     return {
         "label":               label,
@@ -766,6 +932,7 @@ def _eval_test(scenario, hg, test_rays, test_active_mask, test_target_mask,
         "errs_mrad":           errs_centroid_mrad,   # legacy alias (= centroid)
         "errs_centroid_mrad":  errs_centroid_mrad,
         "errs_direction_mrad": errs_direction_mrad,
+        "errs_true_axis_mrad": errs_true_axis_mrad,
         "errs_m":              errs_m,
     }
 
@@ -904,12 +1071,16 @@ def _build_s2_optimizer(kinematic, cfg):
     #                        so Stage 2 refines pointing on the ray-traced objective
     #                        without the extra landing DOFs that can drift the
     #                        direction metric.
+    #   "no_position"      — everything except the 9 translations and the base
+    #                        position, which stay at their nominal values (a fixed
+    #                        model error when the truth has them perturbed).
     _param_set = getattr(cfg, "STAGE2_PARAM_SET", "all")
-    if _param_set not in ("all", "orientation_only"):
+    if _param_set not in ("all", "orientation_only", "no_position"):
         raise ValueError(f"Unknown STAGE2_PARAM_SET {_param_set!r}")
     _orient_only = _param_set == "orientation_only"
-    _transl_lr = 0.0 if _orient_only else cfg.BASE_LR * 5.0
-    _base_lr   = 0.0 if _orient_only else cfg.BASE_LR * 5.0
+    _no_position = _orient_only or _param_set == "no_position"
+    _transl_lr = 0.0 if _no_position else cfg.BASE_LR * 5.0
+    _base_lr   = 0.0 if _no_position else cfg.BASE_LR * 5.0
     _nonopt_lr = 0.0 if _orient_only else cfg.BASE_LR
     opt = torch.optim.Adam(
         [
@@ -921,6 +1092,13 @@ def _build_s2_optimizer(kinematic, cfg):
         ],
         lr=cfg.BASE_LR,
     )
+    if getattr(cfg, "STAGE2_SCHEDULE", "plateau") == "cosine":
+        # Fixed cosine decay over STAGE2_EPOCHS from each group's own LR down to
+        # STAGE2_COSINE_MIN_FACTOR x that LR; independent of the (noisy) val loss.
+        _n = max(int(cfg.STAGE2_EPOCHS), 1)
+        _fmin = float(getattr(cfg, "STAGE2_COSINE_MIN_FACTOR", 0.1))
+        return opt, torch.optim.lr_scheduler.LambdaLR(
+            opt, lambda e: _fmin + (1.0 - _fmin) * 0.5 * (1.0 + math.cos(math.pi * min(e, _n) / _n)))
     _s2_factor = getattr(cfg, "STAGE2_PLATEAU_FACTOR", 0.5)
     sched = torch.optim.lr_scheduler.ReduceLROnPlateau(
         opt, mode="min",
@@ -1490,8 +1668,14 @@ def _save_flux_gif(
     gt_flux_s0: torch.Tensor,
     plots_dir: pathlib.Path,
     heliostat_id: str,
+    target_duration_s: float = 10.0,
 ) -> None:
-    """Animate the predicted flux for training sample 0 over all trail epochs."""
+    """Animate the predicted flux for training sample 0 over all trail epochs.
+
+    fps is derived from the frame count so the whole animation runs for
+    approximately target_duration_s, regardless of how densely trails were
+    captured (PLOT_EVERY).
+    """
     import matplotlib.animation as animation
 
     frames_flux = [ck.get("flux_sample0") for ck in trail_checkpoints]
@@ -1555,10 +1739,11 @@ def _save_flux_gif(
         )
         return [im_pr, pred_dot, title_txt]
 
+    fps = max(1, round(len(trail_checkpoints) / target_duration_s))
     ani = animation.FuncAnimation(
-        fig, _update, frames=len(trail_checkpoints), interval=100, blit=False,
+        fig, _update, frames=len(trail_checkpoints), interval=1000 / fps, blit=False,
     )
-    ani.save(plots_dir / "flux_animation_sample0.gif", writer="pillow", fps=10, dpi=110)
+    ani.save(plots_dir / "flux_animation_sample0.gif", writer="pillow", fps=fps, dpi=110)
     plt.close(fig)
 
 
@@ -1850,7 +2035,9 @@ def run(
     scenario_path: pathlib.Path | str | None = None,
     blocking: bool = False,
     blocking_fixed_tilt: tuple[list[str], float] | None = None,
+    blocking_random_mix: tuple[list[str], int] | None = None,
     sunshape_std_mrad: float | None = None,
+    exclude_train_sample_index: int | None = None,
 ) -> dict:
     """
     Run the two-stage training pipeline and save all outputs.
@@ -1884,6 +2071,14 @@ def run(
         generated with; without it, "blocking on" would model a different
         (weaker/differently-shaped) occlusion than what's actually baked into
         the training targets. Ignored when ``blocking=False``.
+    blocking_random_mix : (blocker_names, seed) -- when ``blocking=True``, for
+        each of these group members independently and reproducibly (hashed
+        per real sample) choose EITHER horizontal (no blocking from that row)
+        OR whatever the target-aim logic already computed (natural target, or
+        ``cfg.BLOCKER_TARGET_NAME`` if set) -- a hedge between two named
+        hypotheses about a real neighbour's actual pose, for real-data runs
+        with no recorded ground truth for it. Mutually exclusive per-row with
+        ``blocking_fixed_tilt``. Ignored when ``blocking=False``.
 
     Returns
     -------
@@ -1926,9 +2121,35 @@ def run(
             f"Sunshape override: covariance {old_cov} -> {new_cov} "
             f"(std {(old_cov ** 0.5 * 1000) if old_cov else float('nan'):.3f} -> {sunshape_std_mrad:.3f} mrad)"
         )
+    # Optional per-sample sun width (cfg.PER_SAMPLE_SUN_MRAD: {sample_key(sun direction): std mrad}).
+    # Samples not in the table (e.g. the clean val/test photos) use sunshape_std_mrad.
+    _per_sample_sun = getattr(cfg, "PER_SAMPLE_SUN_MRAD", None)
+    if _per_sample_sun:
+        from artist_extensions.per_sample_sun import PerSampleSun
+        from one_heliostat_demo.blocking_study.blocking_utils import sample_key as _sun_key
+        _old = scenario.light_sources.light_source_list[0]
+        _default_sun = float(sunshape_std_mrad if sunshape_std_mrad is not None
+                             else _old.distribution_parameters["covariance"] ** 0.5 * 1000)
+        scenario.light_sources.light_source_list[0] = PerSampleSun(
+            number_of_rays=_old.number_of_rays, default_std_mrad=_default_sun, device=device)
+        log.info(f"Per-sample sun: {len(_per_sample_sun)} samples with their own width, default {_default_sun:.3f} mrad")
+
+    def _set_sun_rows(rays: torch.Tensor) -> None:
+        """Before building a ray tracer: one sun width per mini-batch row (no-op without the table)."""
+        if _per_sample_sun:
+            keys = [_sun_key(rays[i]) for i in range(rays.shape[0])]
+            scenario.light_sources.light_source_list[0].set_row_widths(
+                [_per_sample_sun.get(k, _default_sun) for k in keys])
+            _sun_matched.update(k for k in keys if k in _per_sample_sun)
+            _sun_seen.update(keys)
+
+    _sun_matched: set[str] = set()
+    _sun_seen: set[str] = set()
+
     kinematic = hg.kinematics
     n_hel = hg.number_of_heliostats
     _fixed_tilt_rows, _fixed_tilt = None, None  # overwritten below iff blocking=True
+    _random_mix_rows, _random_mix_seed = None, 0  # overwritten below iff blocking=True
 
     # Blocking-aware mode (Experiment S): per-sample neighbour surfaces are
     # injected into the ray tracer; ARTIST's blocking assumes one active
@@ -1966,6 +2187,13 @@ def run(
                 f"Experiment F: blockers aimed at fixed target "
                 f"'{cfg.BLOCKER_TARGET_NAME}' (index {_bt_override}) instead of "
                 f"each sample's own target"
+            )
+        if blocking_random_mix is not None:
+            _mix_names, _random_mix_seed = blocking_random_mix
+            _random_mix_rows = [hg.names.index(n) for n in _mix_names]
+            log.info(
+                f"Random-mix occlusion: rows {_random_mix_rows} ({_mix_names}) randomly "
+                f"horizontal or aimed-per-existing-target, seed={_random_mix_seed}"
             )
 
     # ------------------------------------------------------------------ #
@@ -2006,6 +2234,64 @@ def run(
         test_data  = _load_split(heliostat_id, dataset_dir, "test",  hg, scenario, device)
         pert_tensors = _load_perturbations(dataset_dir, heliostat_id, device)
 
+    # Nominal parameter values, captured BEFORE any fitting touches them. Together
+    # with pert_tensors they reconstruct the ground-truth kinematics the synthetic
+    # dataset was generated from, which is what the true-axis metric compares
+    # against (see _true_axis_error_mrad).
+    nominal_snapshot = _snapshot_kinematic(kinematic) if pert_tensors is not None else None
+
+    # Ground-truth images get the SAME preprocessing as the predicted ones, so a smoothing
+    # filter cannot bias the comparison: it changes how much ray noise each loss sees, not where
+    # its optimum sits. Controlled by cfg.PREDICTED_FLUX_{BLUR_SIGMA,DENOISE_ROUNDS}; both default
+    # to a no-op, so historical runs are unchanged.
+    _gt_sigma = float(getattr(cfg, "PREDICTED_FLUX_BLUR_SIGMA", 0.0))
+    _gt_rounds = int(getattr(cfg, "PREDICTED_FLUX_DENOISE_ROUNDS", 0))
+    if _gt_sigma > 0 or _gt_rounds > 0:
+        log.info(f"Ground-truth flux preprocessing: {_gt_rounds} denoise rounds, blur sigma {_gt_sigma}")
+
+        _cen_from_proc = bool(getattr(cfg, "CENTROID_TARGET_FROM_PREPROCESSED", False))
+        if _cen_from_proc:
+            log.info("Centroid target c_gt recomputed from the PREPROCESSED measured image")
+
+        def _com_enu(flux, target_mask):
+            return bitmap_coordinates_to_target_coordinates(
+                bitmap_coordinates=get_center_of_mass(bitmaps=flux, device=device),
+                bitmap_resolution=torch.tensor(list(flux.shape[-2:]), device=device),
+                solar_tower=scenario.solar_tower, target_area_indices=target_mask,
+                device=device)
+
+        def _preproc_gt(data):
+            if data is None:
+                return None
+            flux, *rest = data
+            proc = preprocess_predicted_flux(flux, _gt_sigma, _gt_rounds)
+            if _cen_from_proc:
+                # c_gt must come from the same measurement operator as the prediction it is
+                # compared with (the predicted centroid is taken on the preprocessed render).
+                # Guard: the raw image's centre of mass must reproduce the stored centroid,
+                # otherwise the recomputation would silently use another convention. They differ
+                # by ~0.5 cm (max ~1.1 cm on AA30) because the stored centroid was taken on the
+                # float render and the image is an 8-bit PNG; a convention error (flipped axis,
+                # wrong target) is tens of cm, hence the 3 cm threshold.
+                centroids, target_mask = rest[0], rest[4]
+                raw = _com_enu(flux, target_mask)
+                dev_cm = float((raw[:, :3] - centroids[:, :3]).norm(dim=-1).max()) * 100
+                if dev_cm > 3.0:
+                    raise RuntimeError(
+                        f"raw-image centre of mass is {dev_cm:.2f} cm from the stored centroid; "
+                        "refusing to redefine c_gt (CENTROID_TARGET_FROM_PREPROCESSED)")
+                new = centroids.clone()
+                new[:, :3] = _com_enu(proc, target_mask)[:, :3]
+                shift_cm = (new[:, :3] - centroids[:, :3]).norm(dim=-1) * 100
+                log.info(f"  c_gt from preprocessed images: raw check {dev_cm:.3f} cm, shift "
+                         f"median {float(shift_cm.median()):.2f} / max {float(shift_cm.max()):.2f} cm")
+                rest[0] = new
+            return (proc, *rest)
+
+        train_data = _preproc_gt(train_data)
+        val_data = _preproc_gt(val_data)
+        test_data = _preproc_gt(test_data)
+
     if train_data is None:
         raise RuntimeError(
             f"No training data found for {heliostat_id} "
@@ -2039,6 +2325,27 @@ def run(
      val_motor_pos, val_active_mask, val_target_mask) = val_data
     (test_flux, test_centroids, test_rays,
      test_motor_pos, test_active_mask, test_target_mask) = test_data
+
+    # Optional single-sample exclusion from the TRAINING set only (val/test are
+    # untouched). Used by loo_sample_consistency_check.py's Stage B: refit the
+    # standard joint pipeline with one suspect training sample removed, to see
+    # whether it was dragging the fit down for everyone else. Purely an index
+    # slice — active_mask is rebuilt via _one_hot_active with the reduced count
+    # since it is a per-heliostat-group COUNT, not a per-sample flag.
+    if exclude_train_sample_index is not None:
+        _n_before = train_flux.shape[0]
+        _keep = torch.ones(_n_before, dtype=torch.bool, device=train_flux.device)
+        _keep[exclude_train_sample_index] = False
+        train_flux = train_flux[_keep]
+        train_centroids = train_centroids[_keep]
+        train_rays = train_rays[_keep]
+        train_motor_pos = train_motor_pos[_keep]
+        train_target_mask = train_target_mask[_keep]
+        train_active_mask = _one_hot_active(hel_idx, int(_keep.sum().item()), n_hel, device)
+        log.info(
+            f"exclude_train_sample_index={exclude_train_sample_index}: "
+            f"train {_n_before} -> {train_flux.shape[0]} samples"
+        )
 
     # Optional per-axis motor-encoder-offset correction (real-data calibration).
     # cfg.MOTOR_OFFSET_STEPS = [axis1, axis2] in motor steps; subtracted from every
@@ -2126,6 +2433,7 @@ def run(
         test_rays, test_active_mask, test_target_mask, test_centroids, test_motor_pos,
         hel_dist_m, cfg, device, "Pre-training", hel_idx=hel_idx, blocking=blocking,
         fixed_tilt_rows=_fixed_tilt_rows, fixed_tilt=_fixed_tilt,
+        nominal_snapshot=nominal_snapshot, pert_tensors=pert_tensors,
     )
 
     # ------------------------------------------------------------------ #
@@ -2208,6 +2516,22 @@ def run(
             train_active_mask, _current_base_pos(), cfg, device,
         )
         _apply_bounds()
+        if getattr(cfg, "SAVE_GEOMETRIC_INIT_CHECKPOINT", False):
+            # The kinematics training actually starts from (same layout as stage1_checkpoint.pt),
+            # for visualising the starting point; off by default.
+            output_dir.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {
+                    "heliostat_id": heliostat_id,
+                    "translation": kinematic.translation_deviation_parameters.detach().cpu(),
+                    "rotation":    kinematic.rotation_deviation_parameters.detach().cpu(),
+                    "act_angle":   kinematic.actuators.optimizable_parameters.detach().cpu(),
+                    "act_offset":  kinematic.actuators.non_optimizable_parameters.detach().cpu(),
+                    "base_pos":    kinematic._base_position_deviation.detach().cpu(),
+                },
+                output_dir / "geometric_init_checkpoint.pt",
+            )
+            log.info(f"Geometric-init checkpoint saved: {output_dir / 'geometric_init_checkpoint.pt'}")
 
     optimizer_s1, scheduler_s1 = _build_s1_optimizer(kinematic, cfg)
 
@@ -2236,6 +2560,8 @@ def run(
                     motor_positions=train_motor_pos,
                     base_pos_delta=_current_base_pos(),
                     target_index_override=_bt_override,
+                    fixed_tilt_rows=_fixed_tilt_rows, fixed_tilt=_fixed_tilt,
+                    random_mix_rows=_random_mix_rows, random_mix_seed=_random_mix_seed,
                 )
                 hg.activate_heliostats(active_heliostats_mask=train_active_mask, device=device)
                 _rep = _current_base_pos().repeat_interleave(train_active_mask, dim=0)
@@ -2298,6 +2624,8 @@ def run(
                         motor_positions=val_motor_pos,
                         base_pos_delta=_current_base_pos(),
                         target_index_override=_bt_override,
+                        fixed_tilt_rows=_fixed_tilt_rows, fixed_tilt=_fixed_tilt,
+                        random_mix_rows=_random_mix_rows, random_mix_seed=_random_mix_seed,
                     )
                 else:
                     val_cents, _ = _forward_pass(
@@ -2323,6 +2651,29 @@ def run(
             "mrad_val_mean":   mrad_val_mean,
             "errs_train_mrad": errs.tolist(),
         })
+
+    # Full kinematics after every optimizer step (DUMP_EPOCH_PARAMS, off by default): same schema
+    # as the stage checkpoints, for drawing parameter trails offline (blocking_study).
+    _epoch_params: list[dict] = []
+
+    def _snap_params(stage: str, epoch: int) -> None:
+        if not getattr(cfg, "DUMP_EPOCH_PARAMS", False):
+            return
+        _epoch_params.append({
+            "stage": stage, "epoch": epoch,
+            "translation": kinematic.translation_deviation_parameters.detach().cpu().clone(),
+            "rotation":    kinematic.rotation_deviation_parameters.detach().cpu().clone(),
+            "act_angle":   kinematic.actuators.optimizable_parameters.detach().cpu().clone(),
+            "act_offset":  kinematic.actuators.non_optimizable_parameters.detach().cpu().clone(),
+            "base_pos":    kinematic._base_position_deviation.detach().cpu().clone(),
+        })
+
+    def _save_epoch_params() -> None:
+        if _epoch_params:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            torch.save(_epoch_params, output_dir / "epoch_params.pt")
+            log.info(f"Per-epoch kinematics ({len(_epoch_params)}) saved: "
+                     f"{output_dir / 'epoch_params.pt'}")
 
     def capture_grad_and_params(abs_epoch: int) -> None:
         def _gnorm(p):
@@ -2361,6 +2712,7 @@ def run(
     # 7. Stage 1 — AlignmentLoss                                          #
     # ------------------------------------------------------------------ #
     capture_trails("pre", 0)
+    _snap_params("start", 0)
 
     _s1_loss_type = getattr(cfg, "STAGE1_LOSS", "motor_steps")
     # Forward-consistent objective (default): compares the forward normal at the
@@ -2460,6 +2812,7 @@ def run(
             test_rays, test_active_mask, test_target_mask, test_centroids, test_motor_pos,
             hel_dist_m, cfg, device, "After Stage 1", hel_idx=hel_idx, blocking=blocking,
             fixed_tilt_rows=_fixed_tilt_rows, fixed_tilt=_fixed_tilt,
+            nominal_snapshot=nominal_snapshot, pert_tensors=pert_tensors,
         )
     elif skip_stage1:
         log.info("--skip-stage1 set — skipping Stage 1 (AlignmentLoss).")
@@ -2522,6 +2875,7 @@ def run(
             optimizer_s1.step()
             _apply_bounds()
             capture_grad_and_params(epoch)
+            _snap_params("S1", epoch)
             stage1_history.append(loss.item())
             stage1_mrad_history.append(s1_train_mrad)
 
@@ -2637,6 +2991,7 @@ def run(
             output_dir / "stage1_checkpoint.pt",
         )
         log.info(f"Stage-1 checkpoint saved: {output_dir / 'stage1_checkpoint.pt'}")
+        _save_epoch_params()
 
         t_s1_min = (time.time() - t_s1) / 60.0
         log.info(f"Stage 1 done in {t_s1_min:.1f} min. Final loss={stage1_history[-1]:.6f}")
@@ -2664,6 +3019,7 @@ def run(
             test_rays, test_active_mask, test_target_mask, test_centroids, test_motor_pos,
             hel_dist_m, cfg, device, "After Stage 1", hel_idx=hel_idx, blocking=blocking,
             fixed_tilt_rows=_fixed_tilt_rows, fixed_tilt=_fixed_tilt,
+            nominal_snapshot=nominal_snapshot, pert_tensors=pert_tensors,
         )
 
     # ------------------------------------------------------------------ #
@@ -2681,6 +3037,26 @@ def run(
     # GT contour precompute, guardrail, empty-flux rescue) -- only the loss
     # object constructed inside that scaffolding differs.
     _s2_contour   = _s2_loss_type in ("contour", "hybrid")
+    # "pixel": sum-normalized whole-image MSE against the real GT flux bitmap
+    # (not just its centroid). Reuses the empty-flux rescue but not the
+    # contour extractor/guardrail -- see pixel_loss_fn below.
+    _s2_pixel     = _s2_loss_type == "pixel"
+    # "pixel_hybrid": 50/50 (by MAGNITUDE, not raw units) blend of focal_spot
+    # (squared metres) and pixel (squared normalized-pixel-intensity) -- see
+    # pixel_hybrid_loss_fn below for the scale-normalization.
+    _s2_pixel_hybrid = _s2_loss_type == "pixel_hybrid"
+    # "ot": entropic Sinkhorn optimal-transport distance between the (coarse-
+    # grid-downsampled) predicted and measured flux distributions -- see
+    # artist_extensions/ot_loss.py. Reuses the empty-flux rescue, no guardrail.
+    _s2_ot        = _s2_loss_type == "ot"
+    # "projection": linear-time multi-scale cumulative projections plus a
+    # robust image pyramid. No transport matrix or iterative solver.
+    _s2_projection = _s2_loss_type == "projection"
+    # "com_vector": Wortberg's "Conventional 2" objective -- cosine similarity
+    # between the predicted and measured COM-VECTORS, squared against 1. Same
+    # ray-traced centroid as focal_spot, compared in angle instead of metres.
+    # Kept separate from focal_spot so a run can reproduce his baseline exactly.
+    _s2_com_vector = _s2_loss_type == "com_vector"
 
     if skip_stage2:
         log.info("--skip-stage2 set — skipping Stage 2 (FocalSpotLoss).")
@@ -2715,16 +3091,130 @@ def run(
             )
         log.info(f"Stage 2 parameter set: {getattr(cfg, 'STAGE2_PARAM_SET', 'all')}")
 
-        def focal_spot_loss_fn(prediction, ground_truth, target_area_indices, bitmap_resolution):
+        # Robust aggregation for contour / OT uses detached robust sample
+        # weights over the original per-sample losses. Plain "l2" is a mean.
+        _contour_reduction = getattr(cfg, "CONTOUR_REDUCTION", "l2")
+        _contour_delta_std = getattr(cfg, "CONTOUR_REDUCTION_DELTA_STD", 1.5)
+        _ot_reduction = getattr(cfg, "OT_REDUCTION", "l2")
+        _ot_delta_std = getattr(cfg, "OT_REDUCTION_DELTA_STD", 1.5)
+        _projection_reduction = getattr(cfg, "PROJECTION_REDUCTION", "l2")
+        _projection_delta_std = getattr(
+            cfg, "PROJECTION_REDUCTION_DELTA_STD", 1.5
+        )
+
+        def _contour_reduce(per_sample: torch.Tensor) -> torch.Tensor:
+            return robust_reduce_centered(per_sample, mode=_contour_reduction, delta_std=_contour_delta_std)
+
+        def _ot_reduce(per_sample: torch.Tensor) -> torch.Tensor:
+            return robust_reduce_centered(per_sample, mode=_ot_reduction, delta_std=_ot_delta_std)
+
+        def _projection_reduce(per_sample: torch.Tensor) -> torch.Tensor:
+            return robust_reduce_centered(
+                per_sample,
+                mode=_projection_reduction,
+                delta_std=_projection_delta_std,
+            )
+
+        # Wortberg "Conventional 2" knobs. His objective is a plain MSE over
+        # samples, so the reduction defaults to "l2" here rather than inheriting
+        # STAGE2_REDUCTION -- a run with com_vector reproduces his baseline as
+        # published unless it is overridden deliberately.
+        _com_vector_power = int(getattr(cfg, "COM_VECTOR_POWER", 2))
+        _com_vector_scale_cfg = getattr(cfg, "COM_VECTOR_SCALE", "auto")
+        _com_vector_scale = 1.0
+        _com_vector_reduction = getattr(cfg, "COM_VECTOR_REDUCTION", "l2")
+        _com_vector_delta_std = getattr(cfg, "COM_VECTOR_REDUCTION_DELTA_STD", 1.5)
+        _com_vector_loss = ComVectorAlignmentLoss(power=_com_vector_power)
+
+        def _com_vector_reduce(per_sample: torch.Tensor) -> torch.Tensor:
+            # The residual is unitless with a physical zero, so "l2" is his mean.
+            if _com_vector_reduction == "l2":
+                return per_sample.mean()
+            return robust_reduce_centered(
+                per_sample, mode=_com_vector_reduction, delta_std=_com_vector_delta_std
+            )
+
+        if _contour_reduction != "l2":
+            log.info(f"Contour reduction: {_contour_reduction}  (delta={_contour_delta_std} std devs)")
+        if _ot_reduction != "l2":
+            log.info(f"OT reduction: {_ot_reduction}  (delta={_ot_delta_std} std devs)")
+        if _projection_reduction != "l2":
+            log.info(
+                f"Projection reduction: {_projection_reduction}  "
+                f"(delta={_projection_delta_std} std devs)"
+            )
+
+        def predicted_centroid_coords(prediction, target_area_indices, bitmap_resolution):
+            """Ray-traced flux centroid as world ENU coordinates on the target.
+
+            Shared by every centroid-based Stage-2 loss so they all read the SAME
+            predicted centroid. The get_center_of_mass -> bitmap_coordinates_to_
+            target_coordinates pair is the sanctioned path: it is what resolves the
+            bitmap-row / ENU sign convention, so never read raw bitmap_u in between.
+            """
             bitmap_coords = get_center_of_mass(bitmaps=prediction, device=device)
-            pred_coords = bitmap_coordinates_to_target_coordinates(
+            return bitmap_coordinates_to_target_coordinates(
                 bitmap_coordinates=bitmap_coords,
                 bitmap_resolution=bitmap_resolution,
                 solar_tower=scenario.solar_tower,
                 target_area_indices=target_area_indices,
                 device=device,
             )
+
+        def focal_spot_loss_fn(prediction, ground_truth, target_area_indices, bitmap_resolution):
+            # `prediction` is already peak-normalized/blurred by the caller --
+            # see the centralized preprocess_predicted_flux() call applied to
+            # every Stage-2 loss right after ray tracing, below.
+            pred_coords = predicted_centroid_coords(
+                prediction, target_area_indices, bitmap_resolution
+            )
             return ((pred_coords[:, :3] - ground_truth[:, :3]) ** 2).sum(dim=-1)
+
+        def com_vector_loss_fn(prediction, ground_truth, origins, target_area_indices,
+                               bitmap_resolution):
+            """Wortberg "Conventional 2": angular loss on the same traced centroid."""
+            pred_coords = predicted_centroid_coords(
+                prediction, target_area_indices, bitmap_resolution
+            )
+            return _com_vector_scale * _com_vector_loss(
+                pred_coords, ground_truth, origins, device
+            )
+
+        def pixel_loss_fn(prediction: torch.Tensor, ground_truth_flux: torch.Tensor) -> torch.Tensor:
+            """Sum-normalized (shape-only) per-pixel squared-error, STAGE2_LOSS == "pixel".
+
+            Predicted flux is in raw ray-traced radiometric units; the real
+            camera GT is normalized to [0,1] by the loader (calibration_parser
+            divides by the fixed 255 constant, not by its own max). Comparing
+            the two raw would just measure that unit mismatch, not a real
+            shape/position error -- the same issue worst_case_flux_diagnostics.py
+            hit and fixed by rescaling both to sum=1 before differencing.
+            Returns one scalar per sample (sum of squared per-pixel residual).
+            """
+            pred_sum = prediction.sum(dim=(-2, -1), keepdim=True).clamp(min=1e-12)
+            gt_sum = ground_truth_flux.sum(dim=(-2, -1), keepdim=True).clamp(min=1e-12)
+            pred_shape = prediction / pred_sum
+            gt_shape = ground_truth_flux / gt_sum
+            return ((pred_shape - gt_shape) ** 2).sum(dim=(-2, -1))
+
+        _ph_weight = getattr(cfg, "PIXEL_HYBRID_WEIGHT", 0.5)
+
+        def pixel_hybrid_loss_fn(prediction, gt_centroid, gt_flux, target_area_indices,
+                                  bitmap_resolution, focal_scale, pixel_scale):
+            """50/50-by-MAGNITUDE blend of focal_spot (squared metres) and pixel
+            (squared normalized-pixel-intensity) residuals, STAGE2_LOSS ==
+            "pixel_hybrid". The two terms are in incomparable units, so each is
+            divided by its own reference magnitude before weighting -- same
+            normalization convention as HybridFocalContourLoss's focal_scale
+            (contour_loss.py), just blending pixel instead of contour. The
+            scales themselves are computed once, per-run, from the post-Stage-1
+            train-set residuals (see the pixel_hybrid setup block below) so
+            they reflect THIS run's own data/blocking config rather than a
+            borrowed constant from an unrelated run.
+            """
+            focal_raw = focal_spot_loss_fn(prediction, gt_centroid, target_area_indices, bitmap_resolution)
+            pixel_raw = pixel_loss_fn(prediction, gt_flux)
+            return _ph_weight * (focal_raw / focal_scale) + (1.0 - _ph_weight) * (pixel_raw / pixel_scale)
 
         scenario.set_number_of_rays(cfg.TRAIN_RAYS)
 
@@ -2737,6 +3227,7 @@ def run(
         # guardrail (eq. 4.45) that falls back to ForwardAimLoss while the #
         # val centroid error exceeds θ_guard.                              #
         # -------------------------------------------------------------- #
+        _s2_fallback_fn = None      # set by whichever loss branch runs; see below
         if _s2_contour:
             _bitmap_res = torch.tensor(
                 [indices.bitmap_resolution, indices.bitmap_resolution], device=device
@@ -2748,6 +3239,7 @@ def run(
                 gaussian_sigma=cfg.CONTOUR_GAUSS_SIGMA,
                 gaussian_kernel_size=cfg.CONTOUR_GAUSS_KSIZE,
                 band_sigma=getattr(cfg, "CONTOUR_BAND_SIGMA", 0.0),
+                edge_threshold=getattr(cfg, "CONTOUR_EDGE_THRESHOLD", None),
             ).to(device)
             _wortberg_loss = WortbergContourLoss(
                 _extractor,
@@ -2755,6 +3247,7 @@ def run(
                 weight_gravity=cfg.CONTOUR_GAMMA,
                 coarse_scale=getattr(cfg, "CONTOUR_COARSE_SCALE", 1.0),
                 gravity_scale=getattr(cfg, "CONTOUR_GRAVITY_SCALE", 1.0),
+                dice_mode=getattr(cfg, "CONTOUR_DICE_MODE", "legacy"),
             )
             if _s2_hybrid:
                 _hybrid_focal_weight = getattr(cfg, "HYBRID_FOCAL_WEIGHT", 0.5)
@@ -2812,6 +3305,178 @@ def run(
                 f"η={cfg.CONTOUR_ETA}  q={cfg.CONTOUR_SMOOTHING_ROUNDS}  "
                 f"β={cfg.CONTOUR_BETA}  γ={cfg.CONTOUR_GAMMA}"
             )
+        elif _s2_pixel:
+            # Lightweight setup: only the empty-flux rescue (a totally missed
+            # beam gives a directionless pixel-loss gradient, same problem
+            # contour mode has). No contour extractor, no guardrail state
+            # machine -- those are contour-specific machinery this loss
+            # doesn't need.
+            _s2_fallback_fn = ForwardAimLoss()
+            log.info(
+                "Stage 2 loss: PixelLoss (sum-normalized flux MSE against the "
+                "real GT bitmap; empty-flux rescue only, no guardrail)"
+            )
+        elif _s2_pixel_hybrid:
+            _s2_fallback_fn = ForwardAimLoss()
+            # One-time, post-Stage-1 reference-scale calibration on this run's
+            # own train set (under its own blocking config) -- the focal_spot
+            # term is in squared metres, the pixel term in squared
+            # normalized-pixel-intensity, so a bare 50/50 weight would be
+            # swamped by whichever happens to be numerically larger. Reuses
+            # _eval_test (the same forward pass Stage-1/Stage-2 evaluation
+            # already uses) rather than hand-rolling a duplicate loop.
+            _s1_calib_eval = _eval_test(
+                scenario, hg, train_rays, train_active_mask, train_target_mask,
+                train_centroids, train_motor_pos, hel_dist_m, cfg, device,
+                label="pixel_hybrid scale calibration (post-Stage-1)", hel_idx=hel_idx,
+                blocking=blocking, fixed_tilt_rows=_fixed_tilt_rows, fixed_tilt=_fixed_tilt,
+            )
+            _ph_focal_scale = max(float((_s1_calib_eval["errs_m"] ** 2).mean()), 1e-12)
+            with torch.no_grad():
+                _ph_pixel_scale = max(
+                    float(pixel_loss_fn(_s1_calib_eval["flux"].to(device), train_flux).mean()),
+                    1e-12,
+                )
+            log.info(
+                f"Stage 2 loss: PixelHybridLoss  weight={_ph_weight} (focal:pixel)  "
+                f"focal_scale={_ph_focal_scale:.3e} m^2  pixel_scale={_ph_pixel_scale:.3e}  "
+                f"(both = post-Stage-1 mean squared residual on this run's train set)"
+            )
+        elif _s2_ot:
+            _ot_grid_sizes = getattr(
+                cfg, "OT_GRID_SIZES", (getattr(cfg, "OT_GRID_SIZE", 32),)
+            )
+            _ot_scale_weights = getattr(cfg, "OT_SCALE_WEIGHTS", None)
+            _ot_epsilon   = getattr(cfg, "OT_EPSILON", 0.05)
+            _ot_mass_reg  = getattr(cfg, "OT_MASS_REGULARIZATION", 0.1)
+            _ot_n_iters   = getattr(cfg, "OT_SINKHORN_ITERS", 50)
+            _ot_aim_weight = getattr(cfg, "OT_FORWARD_AIM_WEIGHT", 0.1)
+            _ot_loss_fn = SinkhornOTLoss(
+                grid_sizes=_ot_grid_sizes,
+                scale_weights=_ot_scale_weights,
+                epsilon=_ot_epsilon,
+                mass_regularization=_ot_mass_reg,
+                n_iters=_ot_n_iters,
+            ).to(device)
+            _s2_fallback_fn = ForwardAimLoss()
+
+            def _ot_target_dimensions(target_indices: torch.Tensor) -> torch.Tensor:
+                n_planar = scenario.solar_tower.number_of_target_areas_per_type[
+                    indices.planar_target_areas
+                ]
+                if bool((target_indices >= n_planar).any()):
+                    raise NotImplementedError(
+                        "OT physical costs currently support planar targets only"
+                    )
+                planar = scenario.solar_tower.target_areas[
+                    indices.planar_target_areas
+                ]
+                return planar.dimensions[target_indices]
+
+            log.info(
+                f"Stage 2 loss: multi-scale unbalanced Sinkhorn divergence  "
+                f"grids={tuple(_ot_grid_sizes)}  epsilon={_ot_epsilon}  "
+                f"mass_reg={_ot_mass_reg}  iters={_ot_n_iters}  "
+                f"forward_aim_weight={_ot_aim_weight}"
+            )
+        elif _s2_projection:
+            _projection_scales = getattr(
+                cfg, "PROJECTION_SCALES", (16, 32, 64)
+            )
+            _projection_scale_weights = getattr(
+                cfg, "PROJECTION_SCALE_WEIGHTS", (0.5, 0.3, 0.2)
+            )
+            _projection_image_weight = getattr(
+                cfg, "PROJECTION_CDF_WEIGHT", 0.7
+            )
+            _projection_cdf_delta = getattr(
+                cfg, "PROJECTION_CDF_DELTA", 0.02
+            )
+            _projection_pixel_delta = getattr(
+                cfg, "PROJECTION_PIXEL_DELTA", 0.02
+            )
+            _projection_aim_weight = getattr(
+                cfg, "PROJECTION_FORWARD_AIM_WEIGHT", 0.1
+            )
+            _projection_loss_fn = MultiScaleProjectionLoss(
+                scales=_projection_scales,
+                scale_weights=_projection_scale_weights,
+                projection_weight=_projection_image_weight,
+                projection_delta=_projection_cdf_delta,
+                pixel_delta=_projection_pixel_delta,
+            ).to(device)
+            _s2_fallback_fn = ForwardAimLoss()
+
+            def _projection_target_dimensions(
+                target_indices: torch.Tensor,
+            ) -> torch.Tensor:
+                n_planar = scenario.solar_tower.number_of_target_areas_per_type[
+                    indices.planar_target_areas
+                ]
+                if bool((target_indices >= n_planar).any()):
+                    raise NotImplementedError(
+                        "Projection-loss aim scaling currently supports planar "
+                        "targets only"
+                    )
+                planar = scenario.solar_tower.target_areas[
+                    indices.planar_target_areas
+                ]
+                return planar.dimensions[target_indices]
+
+            log.info(
+                "Stage 2 loss: MultiScaleProjectionLoss  "
+                f"scales={tuple(_projection_scales)}  "
+                f"scale_weights={tuple(_projection_scale_weights)}  "
+                f"cdf_weight={_projection_image_weight}  "
+                f"forward_aim_weight={_projection_aim_weight}"
+            )
+
+        elif _s2_com_vector:
+            _s2_fallback_fn = ForwardAimLoss()
+            if _com_vector_scale_cfg == "auto":
+                # His loss is unitless and TINY: at 1 mrad it is 2.5e-13, where the
+                # focal-spot residual at 100 m is 1e-2 m^2 -- about eleven orders of
+                # magnitude apart. Reusing Stage-2's learning rate unchanged would
+                # make this arm a silent no-op and the comparison meaningless. A
+                # constant multiplier does not move the minimizer, so calibrate it
+                # on THIS run's train set (never the test set) so both arms start
+                # Stage 2 at the same loss magnitude, i.e. the same effective step.
+                # Set COM_VECTOR_SCALE = 1.0 for his objective at its native scale.
+                _cv_calib = _eval_test(
+                    scenario, hg, train_rays, train_active_mask, train_target_mask,
+                    train_centroids, train_motor_pos, hel_dist_m, cfg, device,
+                    label="com_vector scale calibration (post-Stage-1)", hel_idx=hel_idx,
+                    blocking=blocking, fixed_tilt_rows=_fixed_tilt_rows, fixed_tilt=_fixed_tilt,
+                )
+                _cv_focal = max(float((_cv_calib["errs_m"] ** 2).mean()), 1e-30)
+                _cv_theta = _cv_calib["errs_m"] / hel_dist_m
+                # `errs_m` may be a numpy array or a tensor depending on the
+                # eval path, so stick to operators both support.
+                _cv_native = max(
+                    float((((_cv_theta ** 2) / 2.0) ** _com_vector_power).mean()), 1e-30
+                )
+                _com_vector_scale = _cv_focal / _cv_native
+            else:
+                _com_vector_scale = float(_com_vector_scale_cfg)
+            _cv_scale_note = (
+                "auto, matched to the post-Stage-1 focal-spot magnitude on the train set"
+                if _com_vector_scale_cfg == "auto" else "fixed"
+            )
+            log.info(
+                f"Stage 2 com_vector scale: {_com_vector_scale:.3e} ({_cv_scale_note}) "
+                f"-- a constant, so the optimum is unchanged"
+            )
+            log.info(
+                f"Stage 2 loss: ComVectorAlignmentLoss (Wortberg Conventional 2)  "
+                f"power={_com_vector_power}  reduction={_com_vector_reduction}  "
+                f"(angular, range-free; empty-flux rescue only, no guardrail)"
+            )
+
+        # The focal-spot branch has no setup block of its own, so give it the empty-flux
+        # fallback the other losses build in theirs. Without it a beam that misses the target
+        # entirely yields a 0/0 centre of mass and the NaN never leaves the parameters.
+        if _s2_fallback_fn is None:
+            _s2_fallback_fn = ForwardAimLoss()
 
         # Forward map for Stage 2: orient the heliostat from the recorded motor
         # positions m_c and let the optics decide where the beam lands (compared
@@ -2829,7 +3494,7 @@ def run(
         best_s2_params = None
 
         log.info(
-            f"Stage 2: {'WortbergContourLoss' if _s2_contour else 'FocalSpotLoss'}  |  "
+            f"Stage 2: {'WortbergContourLoss' if _s2_contour else ('PixelLoss' if _s2_pixel else ('PixelHybridLoss' if _s2_pixel_hybrid else ('SinkhornOTLoss' if _s2_ot else ('MultiScaleProjectionLoss' if _s2_projection else ('ComVectorAlignmentLoss' if _s2_com_vector else 'FocalSpotLoss')))))}  |  "
             f"{cfg.STAGE2_EPOCHS} epochs  |  "
             f"{n_mb} mini-batches of ≤{cfg.MINI_BATCH_SIZE} samples"
         )
@@ -2859,6 +3524,7 @@ def run(
                 mb_rays    = train_rays[s:e]
                 mb_target  = train_target_mask[s:e]
                 mb_gt      = train_centroids[s:e]
+                mb_gt_flux = train_flux[s:e]
                 mb_motor   = train_motor_pos[s:e]
                 mb_active  = _one_hot_active(hel_idx, mb_size, n_hel, device)
 
@@ -2871,6 +3537,7 @@ def run(
                         hg, scenario, mb_rays[0], int(mb_target[0].item()), device,
                         target_index_override=_bt_override,
                         fixed_tilt_rows=_fixed_tilt_rows, fixed_tilt=_fixed_tilt,
+                        random_mix_rows=_random_mix_rows, random_mix_seed=_random_mix_seed,
                     )
                     if blocking else None
                 )
@@ -2884,6 +3551,7 @@ def run(
 
                 _s2_align(mb_active, mb_motor)
 
+                _set_sun_rows(mb_rays)
                 ray_tracer = HeliostatRayTracer(
                     scenario=scenario,
                     heliostat_group=hg,
@@ -2892,10 +3560,11 @@ def run(
                     batch_size=max(8, mb_size),
                     random_seed=epoch * 1000 + mb,
                 )
-                if blocking:
+                if blocking and _nb_surfaces is not None:
                     # Neighbours aimed at THIS sample's own target; surfaces are
                     # constants computed above (no grad). mb_size == 1 is
-                    # enforced when blocking.
+                    # enforced when blocking. None = PER_SAMPLE_BLOCKERS says
+                    # this sample is not blocked.
                     ray_tracer.blocking_active = True
                     ray_tracer.blocking_heliostat_surfaces_active = _nb_surfaces
                     with exact_blocking():
@@ -2914,6 +3583,18 @@ def run(
                     )
                 sample_idx = ray_tracer.get_sampler_indices()
                 weight = mb_size / N_TRAIN
+                # Peak-normalize/blur the RAW predicted flux for every image-based
+                # Stage-2 loss (focal_spot, contour, pixel(_hybrid), ot) -- the same
+                # preprocessing, applied once, so all of them see an identically
+                # conditioned prediction. The empty-flux rescue below still checks
+                # the RAW `flux` sum: normalizing rescales an all-zero image to
+                # all-zero too, but a near-empty one would be rescaled up by
+                # peak-normalize and no longer read as "empty" against
+                # CONTOUR_EMPTY_FLUX_EPS, which is calibrated on raw radiometric units.
+                flux_proc = preprocess_predicted_flux(
+                    flux, float(getattr(cfg, "PREDICTED_FLUX_BLUR_SIGMA", 0.0)),
+                    int(getattr(cfg, "PREDICTED_FLUX_DENOISE_ROUNDS", 0)),
+                )
 
                 if _guard_this_epoch:
                     # Guardrail tripped (eq. 4.45): whole epoch on the alignment
@@ -2925,7 +3606,7 @@ def run(
                     )
                 elif _s2_contour:
                     lps, comps = contour_loss_fn(
-                        prediction=flux,
+                        prediction=flux_proc,
                         gt_contours=gt_train_contour.contours[s:e][sample_idx],
                         gt_distance_maps=gt_train_contour.distance_maps[s:e][sample_idx],
                         gt_com_enu=gt_train_contour.com_enu[s:e][sample_idx],
@@ -2949,19 +3630,166 @@ def run(
                             mb_gt[sample_idx], _origins_mb, kinematic, device,
                         )
                         lps = torch.where(empty, lps_align, lps)
+                elif _s2_pixel:
+                    lps = pixel_loss_fn(
+                        prediction=flux_proc,
+                        ground_truth_flux=mb_gt_flux[sample_idx],
+                    )
+                    # Same empty-flux rescue as contour mode: a totally missed
+                    # beam gives sum-normalization nothing to normalize by
+                    # (clamped to a tiny denominator) and a directionless
+                    # gradient either way.
+                    empty = flux.detach().sum(dim=(-2, -1)) < cfg.CONTOUR_EMPTY_FLUX_EPS
+                    if empty.any():
+                        n_empty_rescued += int(empty.sum())
+                        _origins_mb = kinematic.active_heliostat_positions[:, :3][sample_idx]
+                        lps_align = _s2_fallback_fn(
+                            mb_motor[sample_idx], mb_rays[sample_idx],
+                            mb_gt[sample_idx], _origins_mb, kinematic, device,
+                        )
+                        lps = torch.where(empty, lps_align, lps)
+                elif _s2_pixel_hybrid:
+                    lps = pixel_hybrid_loss_fn(
+                        prediction=flux_proc,
+                        gt_centroid=mb_gt[sample_idx],
+                        gt_flux=mb_gt_flux[sample_idx],
+                        target_area_indices=mb_target[sample_idx],
+                        bitmap_resolution=ray_tracer.bitmap_resolution,
+                        focal_scale=_ph_focal_scale,
+                        pixel_scale=_ph_pixel_scale,
+                    )
+                    empty = flux.detach().sum(dim=(-2, -1)) < cfg.CONTOUR_EMPTY_FLUX_EPS
+                    if empty.any():
+                        n_empty_rescued += int(empty.sum())
+                        _origins_mb = kinematic.active_heliostat_positions[:, :3][sample_idx]
+                        lps_align = _s2_fallback_fn(
+                            mb_motor[sample_idx], mb_rays[sample_idx],
+                            mb_gt[sample_idx], _origins_mb, kinematic, device,
+                        )
+                        lps = torch.where(empty, lps_align, lps)
+                elif _s2_ot:
+                    _ot_dims = _ot_target_dimensions(mb_target[sample_idx])
+                    lps_image = _ot_loss_fn(
+                        prediction=flux_proc,
+                        ground_truth_flux=mb_gt_flux[sample_idx],
+                        target_dimensions=_ot_dims,
+                    )
+                    _origins_mb = kinematic.active_heliostat_positions[:, :3][sample_idx]
+                    lps_aim = _s2_fallback_fn(
+                        mb_motor[sample_idx], mb_rays[sample_idx],
+                        mb_gt[sample_idx], _origins_mb, kinematic, device,
+                    )
+                    # A mirror-normal error produces approximately twice that
+                    # reflected-ray angular error. Convert its squared chord to
+                    # receiver-diagonal-normalized landing displacement, matching
+                    # the OT ground-cost scale.
+                    _diag2 = _ot_dims.square().sum(dim=-1).clamp_min(1e-12)
+                    lps_aim = lps_aim * (4.0 * hel_dist_m**2 / _diag2)
+                    lps = (
+                        (1.0 - _ot_aim_weight) * lps_image
+                        + _ot_aim_weight * lps_aim
+                    )
+                    empty = flux.detach().sum(dim=(-2, -1)) < cfg.CONTOUR_EMPTY_FLUX_EPS
+                    if empty.any():
+                        n_empty_rescued += int(empty.sum())
+                        lps = torch.where(empty, lps_aim, lps)
+                elif _s2_projection:
+                    lps_image = _projection_loss_fn(
+                        prediction=flux_proc,
+                        ground_truth_flux=mb_gt_flux[sample_idx],
+                    )
+                    _projection_dims = _projection_target_dimensions(
+                        mb_target[sample_idx]
+                    )
+                    _origins_mb = kinematic.active_heliostat_positions[:, :3][
+                        sample_idx
+                    ]
+                    lps_aim = _s2_fallback_fn(
+                        mb_motor[sample_idx],
+                        mb_rays[sample_idx],
+                        mb_gt[sample_idx],
+                        _origins_mb,
+                        kinematic,
+                        device,
+                    )
+                    _projection_diag2 = (
+                        _projection_dims.square().sum(dim=-1).clamp_min(1e-12)
+                    )
+                    lps_aim = lps_aim * (
+                        4.0 * hel_dist_m**2 / _projection_diag2
+                    )
+                    lps = (
+                        (1.0 - _projection_aim_weight) * lps_image
+                        + _projection_aim_weight * lps_aim
+                    )
+                    empty = (
+                        flux.detach().sum(dim=(-2, -1))
+                        < cfg.CONTOUR_EMPTY_FLUX_EPS
+                    )
+                    if empty.any():
+                        n_empty_rescued += int(empty.sum())
+                        lps = torch.where(empty, lps_aim, lps)
+                elif _s2_com_vector:
+                    _origins_mb = kinematic.active_heliostat_positions[:, :3][sample_idx]
+                    lps = com_vector_loss_fn(
+                        prediction=flux_proc,
+                        ground_truth=mb_gt[sample_idx],
+                        origins=_origins_mb,
+                        target_area_indices=mb_target[sample_idx],
+                        bitmap_resolution=ray_tracer.bitmap_resolution,
+                    )
+                    # Same empty-flux rescue as focal_spot: a missed beam gives a
+                    # 0/0 centre of mass, and the NaN never leaves the parameters.
+                    empty = flux.detach().sum(dim=(-2, -1)) < cfg.CONTOUR_EMPTY_FLUX_EPS
+                    if empty.any():
+                        n_empty_rescued += int(empty.sum())
+                        lps_align = _s2_fallback_fn(
+                            mb_motor[sample_idx], mb_rays[sample_idx],
+                            mb_gt[sample_idx], _origins_mb, kinematic, device,
+                        )
+                        lps = torch.where(empty, lps_align, lps)
                 else:
                     lps = focal_spot_loss_fn(
-                        prediction=flux,
+                        prediction=flux_proc,
                         ground_truth=mb_gt[sample_idx],
                         target_area_indices=mb_target[sample_idx],
                         bitmap_resolution=ray_tracer.bitmap_resolution,
                     )
-                # The robust reduction is defined on the focal-spot residual
-                # (squared METRES). The contour loss and the ForwardAimLoss
-                # guardrail fallback are different quantities entirely, so they
-                # keep a plain mean — applying a metre-scaled delta to them
-                # would be meaningless.
-                (( lps.mean() if _s2_contour else _s2_reduce(lps) ) * weight).backward()
+                    # Same empty-flux rescue the other losses above already have. A beam that
+                    # misses the target entirely gives a centre of mass of 0/0, and the resulting
+                    # NaN propagates into the parameters and never leaves (seen on BA72 under
+                    # blocking: val loss NaN at epoch 1, training dead from epoch 2). Runs that
+                    # never hit an empty sample are unaffected, since without this a single empty
+                    # sample makes the whole run NaN.
+                    empty = flux.detach().sum(dim=(-2, -1)) < cfg.CONTOUR_EMPTY_FLUX_EPS
+                    if empty.any():
+                        n_empty_rescued += int(empty.sum())
+                        _origins_mb = kinematic.active_heliostat_positions[:, :3][sample_idx]
+                        lps_align = _s2_fallback_fn(
+                            mb_motor[sample_idx], mb_rays[sample_idx],
+                            mb_gt[sample_idx], _origins_mb, kinematic, device,
+                        )
+                        lps = torch.where(empty, lps_align, lps)
+                # robust_reduce_squared (focal_spot) needs a squared-metres
+                # residual with a physical zero; contour/ot get their own
+                # centered reduction (robust_reduce_centered, see above);
+                # pixel/pixel_hybrid and the guardrail's ForwardAimLoss
+                # fallback keep a plain mean (unchanged historical behavior).
+                if _guard_this_epoch:
+                    _reduced = lps.mean()
+                elif _s2_contour:
+                    _reduced = _contour_reduce(lps)
+                elif _s2_ot:
+                    _reduced = _ot_reduce(lps)
+                elif _s2_projection:
+                    _reduced = _projection_reduce(lps)
+                elif _s2_pixel or _s2_pixel_hybrid:
+                    _reduced = lps.mean()
+                elif _s2_com_vector:
+                    _reduced = _com_vector_reduce(lps)
+                else:
+                    _reduced = _s2_reduce(lps)
+                (_reduced * weight).backward()
                 mb_loss   = lps.detach().mean() * weight
                 loss_accum = mb_loss if loss_accum is None else loss_accum + mb_loss
 
@@ -2969,6 +3797,7 @@ def run(
             optimizer_s2.step()
             _apply_bounds()
             capture_grad_and_params(cfg.STAGE1_EPOCHS + epoch)
+            _snap_params("S2", epoch)
             stage2_history.append(loss_accum.item())
 
             s2_val_loss = None
@@ -2984,6 +3813,7 @@ def run(
                         msv = ev - sv
                         mbr_v = val_rays[sv:ev];    mbt_v = val_target_mask[sv:ev]
                         mbg_v = val_centroids[sv:ev]; mba_v = _one_hot_active(hel_idx, msv, n_hel, device)
+                        mbg_flux_v = val_flux[sv:ev]
                         mbm_v = val_motor_pos[sv:ev]
 
                         # Blocking: neighbour surfaces first (helper activates
@@ -2993,6 +3823,7 @@ def run(
                                 hg, scenario, mbr_v[0], int(mbt_v[0].item()), device,
                                 target_index_override=_bt_override,
                                 fixed_tilt_rows=_fixed_tilt_rows, fixed_tilt=_fixed_tilt,
+                                random_mix_rows=_random_mix_rows, random_mix_seed=_random_mix_seed,
                             )
                             if blocking else None
                         )
@@ -3004,12 +3835,13 @@ def run(
                             kinematic.active_heliostat_positions + torch.cat([_rep_v, _pad_v], dim=1)
                         )
                         _s2_align(mba_v, mbm_v)
+                        _set_sun_rows(mbr_v)
                         rt_v = HeliostatRayTracer(
                             scenario=scenario, heliostat_group=hg,
                             blocking_active=False, world_size=1, rank=0,
                             batch_size=max(8, msv), random_seed=42,
                         )
-                        if blocking:
+                        if blocking and _nb_surfaces_v is not None:
                             rt_v.blocking_active = True
                             rt_v.blocking_heliostat_surfaces_active = _nb_surfaces_v
                             with exact_blocking():
@@ -3027,9 +3859,13 @@ def run(
                                 device=device,
                             )
                         sidx_v = rt_v.get_sampler_indices()
+                        fl_v_proc = preprocess_predicted_flux(
+                            fl_v, float(getattr(cfg, "PREDICTED_FLUX_BLUR_SIGMA", 0.0)),
+                            int(getattr(cfg, "PREDICTED_FLUX_DENOISE_ROUNDS", 0)),
+                        )
                         if _s2_contour:
                             lps_v, _ = contour_loss_fn(
-                                prediction=fl_v,
+                                prediction=fl_v_proc,
                                 gt_contours=gt_val_contour.contours[sv:ev][sidx_v],
                                 gt_distance_maps=gt_val_contour.distance_maps[sv:ev][sidx_v],
                                 gt_com_enu=gt_val_contour.com_enu[sv:ev][sidx_v],
@@ -3042,7 +3878,7 @@ def run(
                             # COM-accuracy for monitoring / scheduler / guardrail
                             # (thesis §5): centroid error of the same traced flux.
                             lps_foc_v = focal_spot_loss_fn(
-                                prediction=fl_v,
+                                prediction=fl_v_proc,
                                 ground_truth=mbg_v[sidx_v],
                                 target_area_indices=mbt_v[sidx_v],
                                 bitmap_resolution=rt_v.bitmap_resolution,
@@ -3051,16 +3887,100 @@ def run(
                                 (lps_foc_v.clamp(min=0).sqrt() / hel_dist_m * 1000.0)
                                 .mean().item() * (msv / N_VAL)
                             )
+                        elif _s2_pixel:
+                            lps_v = pixel_loss_fn(
+                                prediction=fl_v_proc,
+                                ground_truth_flux=mbg_flux_v[sidx_v],
+                            )
+                        elif _s2_pixel_hybrid:
+                            lps_v = pixel_hybrid_loss_fn(
+                                prediction=fl_v_proc,
+                                gt_centroid=mbg_v[sidx_v],
+                                gt_flux=mbg_flux_v[sidx_v],
+                                target_area_indices=mbt_v[sidx_v],
+                                bitmap_resolution=rt_v.bitmap_resolution,
+                                focal_scale=_ph_focal_scale,
+                                pixel_scale=_ph_pixel_scale,
+                            )
+                        elif _s2_ot:
+                            _ot_dims_v = _ot_target_dimensions(mbt_v[sidx_v])
+                            lps_image_v = _ot_loss_fn(
+                                prediction=fl_v_proc,
+                                ground_truth_flux=mbg_flux_v[sidx_v],
+                                target_dimensions=_ot_dims_v,
+                            )
+                            _origins_v = kinematic.active_heliostat_positions[:, :3][sidx_v]
+                            lps_aim_v = _s2_fallback_fn(
+                                mbm_v[sidx_v], mbr_v[sidx_v], mbg_v[sidx_v],
+                                _origins_v, kinematic, device,
+                            )
+                            _diag2_v = _ot_dims_v.square().sum(dim=-1).clamp_min(1e-12)
+                            lps_aim_v = lps_aim_v * (
+                                4.0 * hel_dist_m**2 / _diag2_v
+                            )
+                            lps_v = (
+                                (1.0 - _ot_aim_weight) * lps_image_v
+                                + _ot_aim_weight * lps_aim_v
+                            )
+                        elif _s2_projection:
+                            lps_image_v = _projection_loss_fn(
+                                prediction=fl_v_proc,
+                                ground_truth_flux=mbg_flux_v[sidx_v],
+                            )
+                            _projection_dims_v = _projection_target_dimensions(
+                                mbt_v[sidx_v]
+                            )
+                            _origins_v = kinematic.active_heliostat_positions[
+                                :, :3
+                            ][sidx_v]
+                            lps_aim_v = _s2_fallback_fn(
+                                mbm_v[sidx_v],
+                                mbr_v[sidx_v],
+                                mbg_v[sidx_v],
+                                _origins_v,
+                                kinematic,
+                                device,
+                            )
+                            _projection_diag2_v = (
+                                _projection_dims_v.square()
+                                .sum(dim=-1)
+                                .clamp_min(1e-12)
+                            )
+                            lps_aim_v = lps_aim_v * (
+                                4.0 * hel_dist_m**2 / _projection_diag2_v
+                            )
+                            lps_v = (
+                                (1.0 - _projection_aim_weight) * lps_image_v
+                                + _projection_aim_weight * lps_aim_v
+                            )
+                        elif _s2_com_vector:
+                            lps_v = com_vector_loss_fn(
+                                prediction=fl_v_proc,
+                                ground_truth=mbg_v[sidx_v],
+                                origins=kinematic.active_heliostat_positions[:, :3][sidx_v],
+                                target_area_indices=mbt_v[sidx_v],
+                                bitmap_resolution=rt_v.bitmap_resolution,
+                            )
                         else:
                             lps_v = focal_spot_loss_fn(
-                                prediction=fl_v,
+                                prediction=fl_v_proc,
                                 ground_truth=mbg_v[sidx_v],
                                 target_area_indices=mbt_v[sidx_v],
                                 bitmap_resolution=rt_v.bitmap_resolution,
                             )
-                        val_accum += (
-                            lps_v.mean() if _s2_contour else _s2_reduce(lps_v)
-                        ).item() * (msv / N_VAL)
+                        if _s2_contour:
+                            _reduced_v = _contour_reduce(lps_v)
+                        elif _s2_ot:
+                            _reduced_v = _ot_reduce(lps_v)
+                        elif _s2_projection:
+                            _reduced_v = _projection_reduce(lps_v)
+                        elif _s2_pixel or _s2_pixel_hybrid:
+                            _reduced_v = lps_v.mean()
+                        elif _s2_com_vector:
+                            _reduced_v = _com_vector_reduce(lps_v)
+                        else:
+                            _reduced_v = _s2_reduce(lps_v)
+                        val_accum += _reduced_v.item() * (msv / N_VAL)
                 s2_val_loss = val_accum
                 if _s2_contour:
                     s2_val_mrad = val_mrad_accum
@@ -3074,7 +3994,10 @@ def run(
                 monitor = s2_val_loss
             else:
                 monitor = loss_accum.item()
-            scheduler_s2.step(monitor)
+            if isinstance(scheduler_s2, torch.optim.lr_scheduler.ReduceLROnPlateau):
+                scheduler_s2.step(monitor)
+            else:  # fixed schedule (STAGE2_SCHEDULE="cosine"): one step per epoch
+                scheduler_s2.step()
 
             # Guardrail state update (with hysteresis to avoid flapping). On every
             # transition the Adam state is reset: moments accumulated under the
@@ -3098,6 +4021,15 @@ def run(
                         f"loss (optimizer state reset)"
                     )
 
+            if (
+                _s2_pixel
+                or _s2_pixel_hybrid
+                or _s2_ot
+                or _s2_projection
+            ) and n_empty_rescued:
+                log.info(f"S2 epoch {epoch}: {n_empty_rescued} empty-flux "
+                         f"sample(s) rescued with ForwardAimLoss")
+
             if _s2_contour:
                 if n_empty_rescued:
                     log.info(f"S2 epoch {epoch}: {n_empty_rescued} empty-flux "
@@ -3111,7 +4043,9 @@ def run(
                     "val_centroid_mrad": s2_val_mrad,
                 })
 
-            if monitor < best_s2_loss:
+            # STAGE2_BEST_MIN_EPOCH: ignore earlier epochs when picking the best one, so
+            # a lucky dip on a small val set early in training cannot be kept.
+            if monitor < best_s2_loss and epoch >= getattr(cfg, "STAGE2_BEST_MIN_EPOCH", 1):
                 best_s2_loss = monitor
                 best_s2_params = {
                     "translation": kinematic.translation_deviation_parameters.clone().detach(),
@@ -3133,8 +4067,28 @@ def run(
             _mon_name = "val centroid mrad" if _s2_contour else "loss"
             log.info(f"Restored best Stage 2 params ({_mon_name}={best_s2_loss:.6f})")
 
+        # Persist the post-Stage-2 state with the same schema as the Stage-1
+        # checkpoint, so a later run can load it via `stage1_checkpoint=` and
+        # continue straight into another Stage-2-shaped stage (e.g. a contour-loss
+        # "Stage 3" refinement seeded from a converged focal-spot optimum).
+        torch.save(
+            {
+                "heliostat_id": heliostat_id,
+                "translation": kinematic.translation_deviation_parameters.detach().cpu(),
+                "rotation":    kinematic.rotation_deviation_parameters.detach().cpu(),
+                "act_angle":   kinematic.actuators.optimizable_parameters.detach().cpu(),
+                "act_offset":  kinematic.actuators.non_optimizable_parameters.detach().cpu(),
+                "base_pos":    kinematic._base_position_deviation.detach().cpu(),
+            },
+            output_dir / "stage2_checkpoint.pt",
+        )
+        log.info(f"Stage-2 checkpoint saved: {output_dir / 'stage2_checkpoint.pt'}")
+        _save_epoch_params()
+
         t_s2_min = (time.time() - t_s2) / 60.0
         log.info(f"Stage 2 done in {t_s2_min:.1f} min. Final loss={stage2_history[-1]:.6f}")
+        if _per_sample_sun:
+            log.info(f"Per-sample sun: {len(_sun_matched)} of {len(_sun_seen)} traced samples used their own width")
 
         # Full-resolution per-epoch Stage-2 loss/LR — always written (unlike the
         # ray-traced TRAIN-set trail captures in convergence_history.csv, which are
@@ -3156,6 +4110,7 @@ def run(
             test_rays, test_active_mask, test_target_mask, test_centroids, test_motor_pos,
             hel_dist_m, cfg, device, "After Stage 2", hel_idx=hel_idx, blocking=blocking,
             fixed_tilt_rows=_fixed_tilt_rows, fixed_tilt=_fixed_tilt,
+            nominal_snapshot=nominal_snapshot, pert_tensors=pert_tensors,
         )
 
     total_min = (time.time() - t_start) / 60.0
@@ -3413,6 +4368,29 @@ def run(
         plots_dir, heliostat_id,
     )
     _save_flux_gif(trail_checkpoints, train_flux[0], plots_dir, heliostat_id)
+    if getattr(cfg, "DUMP_TRAIL_FRAMES", False):
+        # Compact per-epoch record for offline animation (blocking_study/make_convergence_gif.py).
+        # Only sample 0 is kept; the full trail is N_TRAIN bitmaps per epoch. The GT flux was
+        # already preprocessed at load, the predicted frames are raw.
+        torch.save({
+            "heliostat_id":   heliostat_id,
+            "stage1_epochs":  cfg.STAGE1_EPOCHS,
+            "hel_dist_m":     hel_dist_m,
+            "gt_flux":        train_flux[0].detach().cpu().clone(),
+            "gt_centroid":    _bitmap_centroid(train_flux[0]),
+            "frames": [
+                {"label":    c["label"],
+                 "epoch":    c["epoch"],
+                 # clone: flux_sample0 is a VIEW into that epoch's [N_TRAIN, H, W] render, and
+                 # torch.save writes a view's whole storage -- 49x the bytes, 2.6 GB for 200 epochs.
+                 "flux":     c["flux_sample0"].clone(),
+                 "centroid": c["centroids"][0],
+                 "mrad":     (c.get("errs_train_mrad") or [float("nan")])[0],
+                 "mrad_mean": c.get("mrad_mean")}
+                for c in trail_checkpoints if c.get("flux_sample0") is not None
+            ],
+        }, plots_dir / "trail_frames.pt")
+        log.info(f"Trail frames dumped to {plots_dir / 'trail_frames.pt'}")
     _plot_test_flux(s2_eval, test_flux, test_rays, hel_dist_m, plots_dir, heliostat_id)
     _plot_sun_positions_split(train_rays, val_rays, test_rays, plots_dir, heliostat_id)
 

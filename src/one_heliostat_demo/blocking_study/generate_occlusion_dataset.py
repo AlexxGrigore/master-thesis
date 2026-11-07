@@ -170,8 +170,9 @@ def generate(
     max_samples: int | None,
     paired: bool,
     force: bool,
+    ideal_surface: bool = False,
 ) -> dict:
-    scenario_path = SCENARIO_ROOT / heliostat_id / "scenario.h5"
+    scenario_path = SCENARIO_ROOT / heliostat_id / ("scenario_ideal.h5" if ideal_surface else "scenario.h5")
     if not scenario_path.exists():
         raise FileNotFoundError(
             f"No neighbourhood scenario for {heliostat_id}: {scenario_path}. "
@@ -403,6 +404,8 @@ def main() -> None:
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--no-paired", dest="paired", action="store_false")
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--ideal-surface", action="store_true",
+                        help="use scenario_ideal.h5 (no deflectometry) instead of scenario.h5.")
     args = parser.parse_args()
 
     set_logger_config()
@@ -419,6 +422,7 @@ def main() -> None:
         benchmark=args.benchmark, occlusion_root=occlusion_root, device=device,
         n_rays=args.rays, surface_points_per_facet=args.surface_points,
         max_samples=args.max_samples, paired=args.paired, force=args.force,
+        ideal_surface=args.ideal_surface,
     )
 
 

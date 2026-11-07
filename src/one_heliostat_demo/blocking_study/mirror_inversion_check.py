@@ -36,7 +36,7 @@ for _p in (str(_src), str(_here)):
 from artist.raytracing.heliostat_ray_tracer import HeliostatRayTracer  # noqa: E402
 from artist.util import set_logger_config  # noqa: E402
 
-from blocking_utils import apply_stage1_checkpoint, one_hot_mask  # noqa: E402
+from blocking_utils import apply_stage1_checkpoint, apply_stage2_json, one_hot_mask  # noqa: E402
 from brute_blocking import capture_target_intersections  # noqa: E402
 from validate_blocking_flux import configure, load_context, load_train_sun_positions  # noqa: E402
 
@@ -51,6 +51,11 @@ def main() -> None:
     parser.add_argument("--rays", type=int, default=3)
     parser.add_argument("--checkpoint", default=None,
                          help="Stage-1 checkpoint .pt to apply instead of ideal nominal kinematics.")
+    parser.add_argument("--stage2-json", default=None,
+                         help="Stage-2 kinematic_parameters.json to apply instead (see "
+                              "blocking_utils.apply_stage2_json). Mutually exclusive with --checkpoint.")
+    parser.add_argument("--out-suffix", default=None,
+                         help="Override the output folder suffix, e.g. '_stage2_ideal'.")
     args = parser.parse_args()
     heliostat_id = args.heliostat_id
 
@@ -59,7 +64,10 @@ def main() -> None:
     for noisy in ("artist", "PIL"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
-    out_name = f"{heliostat_id}_trained" if args.checkpoint else heliostat_id
+    if args.out_suffix is not None:
+        out_name = f"{heliostat_id}{args.out_suffix}"
+    else:
+        out_name = f"{heliostat_id}_trained" if (args.checkpoint or args.stage2_json) else heliostat_id
     configure(heliostat_id, out_name=out_name)
     from validate_blocking_flux import PLOT_DIR  # noqa: E402
     PLOT_DIR.mkdir(parents=True, exist_ok=True)
@@ -72,6 +80,9 @@ def main() -> None:
     if args.checkpoint:
         apply_stage1_checkpoint(hg.kinematics, args.checkpoint, heliostat_id, device)
         log.info(f"Applied trained Stage-1 checkpoint: {args.checkpoint}")
+    if args.stage2_json:
+        apply_stage2_json(hg.kinematics, args.stage2_json, hel_idx, device)
+        log.info(f"Applied Stage-2 kinematic parameters: {args.stage2_json}")
 
     samples = load_train_sun_positions()
     sun_record = next(s for s in samples if s["sample_id"] == args.sun_sample)

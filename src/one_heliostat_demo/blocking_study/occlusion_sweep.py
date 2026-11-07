@@ -52,6 +52,7 @@ from artist.util import set_logger_config  # noqa: E402
 
 from blocking_utils import (  # noqa: E402
     apply_stage1_checkpoint,
+    apply_stage2_json,
     manually_rotated_surfaces,
     one_hot_mask,
     rotation_about_axis,
@@ -90,7 +91,22 @@ def main() -> None:
     parser.add_argument("--checkpoint", default=None,
                          help="Stage-1 checkpoint .pt to apply instead of ideal nominal kinematics "
                               "(see blocking_utils.apply_stage1_checkpoint). Also renames the output "
-                              "folder to <heliostat_id>_trained so it doesn't clobber the ideal run.")
+                              "folder to <heliostat_id>_trained so it doesn't clobber the ideal run, "
+                              "unless --out-suffix is given.")
+    parser.add_argument("--checkpoint-row", type=int, default=None,
+                         help="Row within --checkpoint's tensors corresponding to this heliostat, for "
+                              "checkpoints trained on a smaller group (e.g. a neighbourhood scenario) "
+                              "whose row order doesn't match the current full-field scenario. When "
+                              "given, only that one row is injected into the heliostat's own row here, "
+                              "instead of a whole-tensor copy_.")
+    parser.add_argument("--stage2-json", default=None,
+                         help="Stage-2 kinematic_parameters.json to apply instead of Stage-1 "
+                              "--checkpoint or ideal nominal kinematics (see "
+                              "blocking_utils.apply_stage2_json). Mutually exclusive with --checkpoint.")
+    parser.add_argument("--out-suffix", default=None,
+                         help="Override the output folder suffix (default: '_trained' when --checkpoint "
+                              "is given, none otherwise). Lets multiple checkpoint variants for the same "
+                              "heliostat write to distinct folders, e.g. '_trained_fullfield'.")
     args = parser.parse_args()
     heliostat_id = args.heliostat_id
 
@@ -99,7 +115,10 @@ def main() -> None:
     for noisy in ("artist", "PIL"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
-    out_name = f"{heliostat_id}_trained" if args.checkpoint else heliostat_id
+    if args.out_suffix is not None:
+        out_name = f"{heliostat_id}{args.out_suffix}"
+    else:
+        out_name = f"{heliostat_id}_trained" if (args.checkpoint or args.stage2_json) else heliostat_id
     configure(heliostat_id, out_name=out_name)
     from validate_blocking_flux import PLOT_DIR, GIF_DIR  # noqa: E402
     PLOT_DIR.mkdir(parents=True, exist_ok=True)
@@ -110,9 +129,23 @@ def main() -> None:
         device, surface_points_per_facet=args.surface_points, rays_per_surface_point=args.rays,
     )
     n_hel = hg.number_of_heliostats
-    if args.checkpoint:
+    if args.checkpoint and args.checkpoint_row is not None:
+        ckpt = torch.load(args.checkpoint, map_location=device)
+        kin = hg.kinematics
+        kin.translation_deviation_parameters.data[hel_idx] = ckpt["translation"][args.checkpoint_row].to(device)
+        kin.rotation_deviation_parameters.data[hel_idx] = ckpt["rotation"][args.checkpoint_row].to(device)
+        kin.actuators.optimizable_parameters.data[hel_idx] = ckpt["act_angle"][args.checkpoint_row].to(device)
+        kin.actuators.non_optimizable_parameters.data[hel_idx] = ckpt["act_offset"][args.checkpoint_row].to(device)
+        if not hasattr(kin, "_base_position_deviation") or kin._base_position_deviation is None:
+            kin._base_position_deviation = torch.zeros(n_hel, 3, device=device)
+        kin._base_position_deviation[hel_idx] = ckpt["base_pos"][args.checkpoint_row].clone().to(device)
+        log.info(f"Injected row {args.checkpoint_row} of {args.checkpoint} into heliostat row {hel_idx}")
+    elif args.checkpoint:
         apply_stage1_checkpoint(hg.kinematics, args.checkpoint, heliostat_id, device)
         log.info(f"Applied trained Stage-1 checkpoint: {args.checkpoint}")
+    if args.stage2_json:
+        apply_stage2_json(hg.kinematics, args.stage2_json, hel_idx, device)
+        log.info(f"Applied Stage-2 kinematic parameters: {args.stage2_json}")
 
     samples = load_train_sun_positions()
     sun_record = next(s for s in samples if s["sample_id"] == args.sun_sample)
@@ -231,7 +264,7 @@ def main() -> None:
     _plot_endpoints(ax1)
     ax1.set_xlabel("bitmap e [px]"); ax1.set_ylabel("bitmap u [px]")
     ax1.set_title(f"{heliostat_id}: focal spot (unblocked) with the two occlusion endpoints\n"
-                  f"(real neighbours {', '.join(blocker_names)}, sun sample {args.sun_sample})")
+                  f"(Deflectometry OFF, real neighbours {', '.join(blocker_names)}, sun sample {args.sun_sample})")
     ax1.legend(loc="upper right", fontsize=8, framealpha=0.9)
 
     pad_px = 8
@@ -270,7 +303,7 @@ def main() -> None:
     ax2.set_xlabel("east offset from unblocked centroid [m]")
     ax2.set_ylabel("up offset from unblocked centroid [m]")
     ax2.set_title(f"{heliostat_id}: centroid trajectory relative to the unblocked position\n"
-                  f"as blockers tilt vertical -> horizontal (real neighbours, sample {args.sun_sample})")
+                  f"as blockers tilt vertical -> horizontal (Deflectometry OFF, real neighbours, sample {args.sun_sample})")
     ax2.legend(loc="best", fontsize=8)
     ax2.grid(alpha=0.3)
     fig2.tight_layout()

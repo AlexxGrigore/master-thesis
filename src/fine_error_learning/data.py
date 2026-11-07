@@ -18,6 +18,7 @@ import json
 import logging
 import pathlib
 from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 
@@ -46,6 +47,7 @@ class HeliostatMeasurements:
     motor_positions: torch.Tensor # [N, 2] recorded encoder ticks
     target_indices: torch.Tensor  # [N] long
     target_centers: torch.Tensor  # [N, 3] absolute ENU center of the aim target
+    predicted_flux: torch.Tensor | None = None  # [N, 256, 256], cached Stage-1 flux
 
     @property
     def n(self) -> int:
@@ -63,6 +65,11 @@ class HeliostatMeasurements:
             motor_positions=self.motor_positions[:max_measurements],
             target_indices=self.target_indices[:max_measurements],
             target_centers=self.target_centers[:max_measurements],
+            predicted_flux=(
+                self.predicted_flux[:max_measurements]
+                if self.predicted_flux is not None
+                else None
+            ),
         )
 
     def raw_scalars(self) -> torch.Tensor:
@@ -127,6 +134,126 @@ def load_measurements(
     )
 
 
+def load_real_paint_measurements(
+    heliostat_id: str,
+    cfg,
+    split: str,
+    heliostat_group,
+    scenario,
+    device: torch.device,
+) -> HeliostatMeasurements | None:
+    """Load one logical fixed split from the real PAINT benchmark.
+
+    The mapping matches the current ``run_all.py --use-fixed-split`` convention:
+    PAINT's validation rows are the final held-out test set and PAINT's test
+    rows are used for model selection.  The same 2% active-pixel quality gate
+    as the Stage-1/Stage-2 baseline is applied independently to each split.
+    """
+    if not all(
+        [cfg.REAL_BENCHMARK_CSV, cfg.REAL_CALIBRATION_DIR, cfg.REAL_FLUX_DIR]
+    ):
+        raise ValueError("Real PAINT paths were not configured.")
+    from artist.io.paint_calibration_parser import PaintCalibrationDataParser
+    paint_split = {"train": "train", "val": "test", "test": "validation"}[split]
+    mapping_by_id = _real_mapping_by_id(
+        str(pathlib.Path(cfg.REAL_BENCHMARK_CSV)),
+        str(pathlib.Path(cfg.REAL_CALIBRATION_DIR)),
+        str(pathlib.Path(cfg.REAL_FLUX_DIR)),
+        paint_split,
+    )
+    item = mapping_by_id.get(heliostat_id)
+    if item is None:
+        return None
+    mapping = [(heliostat_id, item[0], item[1])]
+    parser = PaintCalibrationDataParser(centroid_extraction_method="UTIS")
+    flux, focal_spots, incident_rays, motor_positions, _, target_mask = (
+        parser.parse_data_for_reconstruction(
+            heliostat_data_mapping=mapping,
+            heliostat_group=heliostat_group,
+            scenario=scenario,
+            device=device,
+        )
+    )
+    # Keep the quality gate exactly aligned with the fresh real S1/S2 baseline.
+    keep = (flux > 0.01).flatten(1).float().mean(dim=1) >= 0.02
+    if not bool(keep.any()):
+        log.warning("%s: no active real flux images in %s", heliostat_id, split)
+        return None
+    planar = scenario.solar_tower.target_areas[index_mapping.planar_target_areas]
+    target_indices = target_mask[keep]
+    return HeliostatMeasurements(
+        heliostat_id=heliostat_id,
+        flux=flux[keep],
+        focal_spots=focal_spots[keep],
+        incident_rays=incident_rays[keep],
+        motor_positions=motor_positions[keep],
+        target_indices=target_indices,
+        target_centers=planar.centers[target_indices, :3].float(),
+    )
+
+
+@lru_cache(maxsize=6)
+def _real_mapping_by_id(
+    benchmark_csv: str,
+    calibration_dir: str,
+    flux_dir: str,
+    split: str,
+) -> dict[str, tuple[list[pathlib.Path], list[pathlib.Path]]]:
+    """Index a real-data split once instead of rescanning it per heliostat."""
+    from utils.evaluation import build_heliostat_data_mapping
+
+    mapping = build_heliostat_data_mapping(
+        pathlib.Path(benchmark_csv),
+        pathlib.Path(calibration_dir),
+        pathlib.Path(flux_dir),
+        split,
+    )
+    return {
+        heliostat_id: (calibration_paths, flux_paths)
+        for heliostat_id, calibration_paths, flux_paths in mapping
+    }
+
+
+def load_measurements_for_cfg(
+    cfg,
+    split: str,
+    heliostat_id: str,
+    heliostat_group,
+    scenario,
+    device: torch.device,
+) -> HeliostatMeasurements | None:
+    """Load synthetic or fixed-split real measurements for the active FEL run."""
+    if getattr(cfg, "REAL_DATA", False):
+        measurements = load_real_paint_measurements(
+            heliostat_id, cfg, split, heliostat_group, scenario, device
+        )
+    else:
+        measurements = load_measurements(
+            pathlib.Path(cfg.SYNTHETIC_DATA_DIR) / split,
+            heliostat_id,
+            heliostat_group,
+            scenario,
+            device,
+        )
+    if measurements is None or not getattr(cfg, "PAIRED_IMAGES", False):
+        return measurements
+    cache_root = getattr(cfg, "PAIRED_CACHE_DIR", None)
+    if cache_root is None:
+        raise ValueError("PAIRED_IMAGES requires PAIRED_CACHE_DIR.")
+    cache_path = pathlib.Path(cache_root) / split / f"{heliostat_id}.pt"
+    if not cache_path.exists():
+        raise FileNotFoundError(f"Missing paired Stage-1 cache: {cache_path}")
+    payload = torch.load(cache_path, map_location=device, weights_only=True)
+    predicted = payload["predicted_flux"].to(device=device, dtype=measurements.flux.dtype)
+    if predicted.shape != measurements.flux.shape:
+        raise ValueError(
+            f"Paired cache shape mismatch for {heliostat_id}/{split}: "
+            f"{tuple(predicted.shape)} != {tuple(measurements.flux.shape)}"
+        )
+    measurements.predicted_flux = predicted
+    return measurements
+
+
 # ---------------------------------------------------------------------------
 # Scalar standardization (train-split statistics)
 # ---------------------------------------------------------------------------
@@ -168,7 +295,8 @@ def build_model_tokens(
 
     Returns
     -------
-    flux    : [k, 256, 256] — zero rows for padding
+    flux    : [k, 256, 256] or [k, 2, 256, 256] — normalized GT, optionally
+              paired with the cached normalized/blurred/normalized prediction
     scalars : [k, 5]        — standardized; zero rows for padding
     mask    : [k] bool      — True for real measurements, False for padding
 
@@ -184,16 +312,32 @@ def build_model_tokens(
         else:
             idx = torch.randperm(n, generator=generator, device=device)[:k]
         mask = torch.ones(k, dtype=torch.bool, device=device)
-        flux = measurements.flux[idx]
+        gt_flux = measurements.flux[idx]
+        pred_flux = (
+            measurements.predicted_flux[idx]
+            if measurements.predicted_flux is not None
+            else None
+        )
         scalars = measurements.raw_scalars()[idx]
     else:
         mask = torch.zeros(k, dtype=torch.bool, device=device)
         mask[:n] = True
-        flux = torch.zeros(k, *measurements.flux.shape[1:], device=device)
-        flux[:n] = measurements.flux
+        gt_flux = torch.zeros(k, *measurements.flux.shape[1:], device=device)
+        gt_flux[:n] = measurements.flux
+        if measurements.predicted_flux is not None:
+            pred_flux = torch.zeros_like(gt_flux)
+            pred_flux[:n] = measurements.predicted_flux
+        else:
+            pred_flux = None
         scalars = torch.zeros(k, N_SCALARS, device=device)
         scalars[:n] = measurements.raw_scalars()
 
+    gt_flux = gt_flux / gt_flux.amax(dim=(-2, -1), keepdim=True).clamp_min(1e-12)
+    if pred_flux is not None:
+        pred_flux = pred_flux / pred_flux.amax(
+            dim=(-2, -1), keepdim=True
+        ).clamp_min(1e-12)
+    flux = torch.stack([gt_flux, pred_flux], dim=1) if pred_flux is not None else gt_flux
     scalars = (scalars - scaler_mean.to(device)) / scaler_std.to(device)
     # Keep padding rows exactly zero after standardization.
     scalars = scalars * mask.unsqueeze(-1)

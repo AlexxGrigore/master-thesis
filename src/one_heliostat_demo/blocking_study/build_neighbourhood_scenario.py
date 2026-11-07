@@ -121,8 +121,15 @@ def build(
     lateral_m: float,
     force: bool,
     device: torch.device,
+    members_override: list[str] | None = None,
 ) -> pathlib.Path:
-    """Build one neighbourhood scenario and return the path of the HDF5 file."""
+    """Build one neighbourhood scenario and return the path of the HDF5 file.
+
+    ``members_override`` replaces the geometric screen with an explicit neighbour list. The screen
+    is a cone test that returns CANDIDATES, and measurement shows only one to three of them ever
+    remove a ray (`new_outputs/realdata_blocking_prestudy/`); since exact blocking costs
+    O(rays x primitives), carrying the rest is pure overhead. Pass the measured blockers here.
+    """
     heliostats_dir = paint_dir / "heliostats"
     out_dir = scenario_root / heliostat_id
     out_path = out_dir / ("scenario_ideal.h5" if ideal_only else "scenario.h5")
@@ -131,7 +138,13 @@ def build(
     screen = select_blockers(
         heliostat_id, field, forward_m=forward_m, lateral_m=lateral_m
     )
-    blockers = [h for h in screen["union"] if _properties_path(heliostats_dir, h).exists()]
+    if members_override is not None:
+        missing = [h for h in members_override if not _properties_path(heliostats_dir, h).exists()]
+        if missing:
+            raise FileNotFoundError(f"{heliostat_id}: no PAINT properties for {missing}")
+        blockers = [h for h in members_override if h != heliostat_id]
+    else:
+        blockers = [h for h in screen["union"] if _properties_path(heliostats_dir, h).exists()]
 
     # The trained heliostat comes first so its group row index is 0 by construction, but
     # nothing downstream may rely on that: always resolve it through `hg.names`.
@@ -179,16 +192,19 @@ def build(
                 device=device,
             )
         )
-        ideal_list, _ = paint_scenario_parser.extract_paint_heliostats_ideal_surface(
-            paths=[(h, _properties_path(heliostats_dir, h)) for h in blockers],
-            power_plant_position=power_plant_config.power_plant_position,
-            number_of_nurbs_control_points=_N_CONTROL_POINTS,
-            device=device,
-        )
+        # A measured member list can be empty (nothing in front of this heliostat ever blocks),
+        # and the parser cannot take an empty path list.
+        ideal_heliostats = []
+        if blockers:
+            ideal_list, _ = paint_scenario_parser.extract_paint_heliostats_ideal_surface(
+                paths=[(h, _properties_path(heliostats_dir, h)) for h in blockers],
+                power_plant_position=power_plant_config.power_plant_position,
+                number_of_nurbs_control_points=_N_CONTROL_POINTS,
+                device=device,
+            )
+            ideal_heliostats = ideal_list.heliostat_list
         heliostat_list_config = fitted_list
-        heliostat_list_config.heliostat_list = (
-            fitted_list.heliostat_list + ideal_list.heliostat_list
-        )
+        heliostat_list_config.heliostat_list = fitted_list.heliostat_list + ideal_heliostats
         surface_note = f"deflectometry ({deflectometry.name}) + {len(blockers)} ideal"
     else:
         heliostat_list_config, prototype_config = (
@@ -218,7 +234,11 @@ def build(
                 "heliostat_id": heliostat_id,
                 "members": members,
                 "blockers": blockers,
-                "per_target": {k: v for k, v in screen.items() if k != "union"},
+                "per_target": ({k: [b for b in v if b in blockers]
+                                for k, v in screen.items() if k != "union"}
+                               if members_override is not None
+                               else {k: v for k, v in screen.items() if k != "union"}),
+                "members_source": "measured" if members_override is not None else "cone_test",
                 "forward_m": forward_m,
                 "lateral_m": lateral_m,
                 "surfaces": surface_note,
@@ -245,6 +265,9 @@ def main() -> None:
     parser.add_argument("--lateral", type=float, default=6.0,
                         help="Box half-width sideways [m].")
     parser.add_argument("--output-dir", type=pathlib.Path, default=None)
+    parser.add_argument("--members-json", type=pathlib.Path, default=None,
+                        help="JSON mapping heliostat id -> explicit member list, replacing the "
+                             "geometric screen (see realdata_blocking_prestudy.py --attribute).")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
 
@@ -259,6 +282,8 @@ def main() -> None:
     log.info(f"Scenarios: {scenario_root}")
     log.info(f"Device   : {device}")
 
+    members_map = (json.loads(args.members_json.read_text())["members"]
+                   if args.members_json else {})
     started = time.time()
     for hid in args.heliostat_ids:
         path = build(
@@ -270,6 +295,7 @@ def main() -> None:
             lateral_m=args.lateral,
             force=args.force,
             device=device,
+            members_override=members_map.get(hid),
         )
         log.info(f"  -> {path}")
     log.info(f"done in {(time.time() - started) / 60:.1f} min")

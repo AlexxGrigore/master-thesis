@@ -4,11 +4,12 @@ Fresh implementation of the contour loss from Wortberg (2025), *Image Based
 Heliostat-Calibration in Solar Tower Power Plants with Differentiable
 Kinematics and Artificial Intelligence* (RWTH Aachen / DLR), §4.2.3–4.2.4.
 
-Instead of collapsing each flux image to its centre of mass (which occlusion
-by neighbouring heliostats corrupts — flux is eaten from the LOWER part of the
-spot, pulling the COM upward), this loss extracts the *upper* contour of the
+Motivated by cases where neighbouring heliostats remove lower-spot flux, this
+loss extracts the *upper* contour of the
 focal spot from both the predicted and the measured flux image and drives the
 predicted contour onto the measured one via three complementary terms:
+Real deflectometry surfaces do not guarantee lower-spot removal or an unchanged
+upper contour; blocking robustness must be established for the studied case.
 
 Coarse (soft distance field, eq. 4.36)
     Predicted contour mass weighted by the Euclidean distance to the nearest
@@ -79,6 +80,9 @@ class ContourExtractor(torch.nn.Module):
         pixels to compute a gradient from. Applied AFTER Sobel+ReLU, so it
         only affects band width/softness, not which region survives
         thresholding.
+    edge_threshold : float or None
+        Sobel-response threshold for target distance maps, independent of the
+        flux threshold ``tau``. None preserves historical use of ``tau``.
     """
 
     def __init__(
@@ -89,6 +93,7 @@ class ContourExtractor(torch.nn.Module):
         gaussian_sigma: float = 1.0,
         gaussian_kernel_size: int = 5,
         band_sigma: float = 0.0,
+        edge_threshold: float | None = None,
     ) -> None:
         super().__init__()
         if gaussian_kernel_size % 2 != 1:
@@ -97,6 +102,11 @@ class ContourExtractor(torch.nn.Module):
         self.eta = eta
         self.smoothing_rounds = smoothing_rounds
         self.band_sigma = band_sigma
+        if edge_threshold is not None and edge_threshold <= 0:
+            raise ValueError("edge_threshold must be positive")
+        # Intensity and Sobel-response thresholds have different units.
+        # None preserves historical experiments exactly.
+        self.edge_threshold = tau if edge_threshold is None else edge_threshold
 
         # Fixed kernels as buffers so device/dtype follow the module.
         ax = torch.arange(gaussian_kernel_size, dtype=torch.float32)
@@ -320,7 +330,7 @@ def build_contour_ground_truth(
         contours = torch.cat(
             [extractor(flux[i : i + chunk_size]) for i in range(0, flux.shape[0], chunk_size)]
         )
-        dmaps = gt_distance_maps(contours, extractor.tau)
+        dmaps = gt_distance_maps(contours, extractor.edge_threshold)
         com_enu = bitmap_coordinates_to_target_coordinates(
             bitmap_coordinates=contour_center_of_mass(contours),
             bitmap_resolution=bitmap_resolution,
@@ -366,6 +376,9 @@ class WortbergContourLoss:
         Divides the raw Gravity term before weighting (default 1.0, a no-op).
         Raw Gravity is a metres-scale COM distance, ~0.05–0.15 m in this
         project's runs — same purpose as coarse_scale, for γ.
+    dice_mode : {"legacy", "squared"}
+        Squared-sum Dice handles nonnegative Sobel amplitudes above one and
+        gives zero fine loss for identical contours. Legacy preserves old runs.
     """
 
     def __init__(
@@ -376,6 +389,7 @@ class WortbergContourLoss:
         dice_eps: float = 1e-6,
         coarse_scale: float = 1.0,
         gravity_scale: float = 1.0,
+        dice_mode: str = "legacy",
     ) -> None:
         if weight_coarse < 0 or weight_gravity < 0 or weight_coarse + weight_gravity > 1:
             raise ValueError("Require β, γ ≥ 0 and β + γ ≤ 1")
@@ -388,6 +402,9 @@ class WortbergContourLoss:
         self.dice_eps = dice_eps
         self.coarse_scale = coarse_scale
         self.gravity_scale = gravity_scale
+        if dice_mode not in ("legacy", "squared"):
+            raise ValueError("dice_mode must be 'legacy' or 'squared'")
+        self.dice_mode = dice_mode
 
     def __call__(
         self,
@@ -439,6 +456,13 @@ class WortbergContourLoss:
         # Fine (eq. 4.38–4.39): 1 − soft DICE.
         inter = (c_pred * gt_contours).sum(dim=(-2, -1))
         denom = c_pred.sum(dim=(-2, -1)) + gt_contours.sum(dim=(-2, -1))
+        if self.dice_mode == "squared":
+            # Valid for nonnegative Sobel amplitudes, including values > 1.
+            # Identical nonempty contours attain zero loss and zero gradient.
+            denom = (
+                c_pred.square().sum(dim=(-2, -1))
+                + gt_contours.square().sum(dim=(-2, -1))
+            )
         fine = 1.0 - (2.0 * inter + self.dice_eps) / (denom + self.dice_eps)
 
         # Gravity (eq. 4.40): COM distance in metres on the target surface.

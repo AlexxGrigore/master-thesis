@@ -85,6 +85,19 @@ DATA_MODE = "synthetic"
 # Centroid extraction method used by PaintCalibrationDataParser (real data only).
 CENTROID_METHOD = "UTIS"
 
+# Where the centroid target c_gt comes from when the measured images are preprocessed
+# (PREDICTED_FLUX_*). False (DEFAULT, historical): the stored centroid of the RAW measured image,
+# while the predicted centroid is taken on the preprocessed render -- two different operators.
+# True: recompute c_gt as the centre of mass of the PREPROCESSED measured image, so both sides use
+# the same measurement operator (synthetic studies; train.py checks that the raw image's centre of
+# mass reproduces the stored centroid before redefining it). Real PAINT centroids (UTIS) are a
+# different estimator altogether, so leave this off for real data.
+CENTROID_TARGET_FROM_PREPROCESSED = False
+
+# Save the full kinematics after every optimizer step of both stages to epoch_params.pt (same
+# schema as the stage checkpoints), for drawing aim/centroid trails offline. Off by default.
+DUMP_EPOCH_PARAMS = False
+
 # Per-axis motor-encoder-offset correction (real data only).
 # MOTOR_OFFSET_STEPS: [axis1, axis2] in raw motor steps, subtracted from every
 #   recorded motor position (manual override). None = disabled.
@@ -109,6 +122,12 @@ AUTO_MOTOR_OFFSET_MODE = "constant"
 SURFACE_POINTS_PER_FACET = 25    # 25×25 = 625 pts/facet
 TRAIN_RAYS   = 10                # rays per surface point during Stage 2 training
 DISPLAY_RAYS = 50                # rays for pre/post-training evaluation plots
+
+# Optional preprocessing before extracting a centroid from a predicted flux
+# bitmap. Zero preserves the historical Stage-2 behavior. Scaling studies pass
+# 2 px explicitly to match the FEL 25×25 convention:
+# peak-normalize -> Gaussian blur -> peak-normalize.
+PREDICTED_FLUX_BLUR_SIGMA = 0.0
 GENERATE_RAYS = 100              # rays for synthetic GT data generation
 
 # ============================================================================
@@ -190,6 +209,22 @@ STAGE1_SELECT_ON      = "mrad"
 #                  the alignment warm-up that puts the beam on target, so the
 #                  contour loss runs from Stage-2 epoch 1 (no in-stage ramp);
 #                  a guardrail falls back to ForwardAimLoss on divergence.
+#   "hybrid"     — blend of focal_spot + contour, see HYBRID_FOCAL_WEIGHT below.
+#   "pixel"      — sum-normalized whole-image MSE against the real GT flux
+#                  bitmap (shape, not just centroid).
+#   "pixel_hybrid" — blend of focal_spot + pixel, see PIXEL_HYBRID_WEIGHT.
+#   "ot"         — multi-scale unbalanced Sinkhorn divergence between predicted
+#                  and measured flux. It uses the whole image, permits blocked
+#                  mass to remain unmatched, and includes a weak ForwardAimLoss
+#                  physics anchor. See OT_* below.
+#   "projection" — efficient multi-scale cumulative projections in horizontal,
+#                  vertical and both diagonal directions, plus a robust pixel
+#                  pyramid and weak ForwardAimLoss anchor. See PROJECTION_*.
+#   "com_vector" — Wortberg's "Conventional 2" baseline (his thesis eq. 4.26-4.28):
+#                  the SAME ray-traced centroid as focal_spot, but compared as an
+#                  angle — mean (cos_sim(r_pred,COM, r_gt,COM) - 1)^2 — instead of
+#                  a squared distance in metres. Use it to reproduce his numbers;
+#                  see COM_VECTOR_* below.
 STAGE2_LOSS = "focal_spot"
 
 # ----------------------------------------------------------------------------
@@ -228,6 +263,33 @@ STAGE2_PARAM_SET = "all"
 STAGE2_REDUCTION         = "soft_l1"
 STAGE2_HUBER_DELTA_MRAD  = 3.0
 STAGE2_TRIM_FRACTION     = 0.25
+
+# ----------------------------------------------------------------------------
+# STAGE2_LOSS == "com_vector" (Wortberg "Conventional 2")
+# ----------------------------------------------------------------------------
+# His objective is a plain MSE of (cos_sim - 1) over samples, so the reduction
+# here defaults to "l2" (a mean) rather than inheriting STAGE2_REDUCTION — a
+# com_vector run reproduces his baseline as published unless overridden.
+# For a fair one-variable comparison against focal_spot, set STAGE2_REDUCTION
+# to "l2" as well: otherwise the arms differ in BOTH the objective and the
+# robust reduction, and the reduction alone was worth a centroid median of
+# -0.23 mrad on 54/63 heliostats (see the stage2_matrix study).
+COM_VECTOR_REDUCTION           = "l2"     # "l2" | "huber" | "soft_l1" | "trimmed"
+COM_VECTOR_REDUCTION_DELTA_STD = 1.5
+# 2 = his exact objective, (cos-1)^2, which is QUARTIC in the angle and so very
+# flat at the optimum. 1 = (1 - cos), quadratic in the angle like our metric
+# loss. Running both isolates the flat-optimum effect from the range-free
+# (angular vs metres) effect — the two ways his objective differs from ours.
+COM_VECTOR_POWER               = 2
+# His loss is unitless and tiny: at 1 mrad it evaluates to 2.5e-13, where the
+# focal-spot residual at 100 m is ~1e-2 m^2. Left at its native scale it would
+# be a silent no-op under Stage-2 learning rates tuned for metres, and the
+# comparison would measure the learning rate, not the objective. A constant
+# multiplier leaves the minimizer untouched, so "auto" calibrates it on THIS
+# run's TRAIN set (never test) to the post-Stage-1 focal-spot magnitude, putting
+# both arms on the same effective step size. Set 1.0 for his native scale, or a
+# float to pin it across runs.
+COM_VECTOR_SCALE               = "auto"   # "auto" | float
 
 # Contour extraction (thesis §4.2.3). τ/η are the Bayesian-optimized values for
 # simulated STJ flux — the thesis says to RETUNE on other data (our real PAINT
@@ -280,6 +342,79 @@ HYBRID_FOCAL_SCALE  = 1.0
 CONTOUR_GUARDRAIL_FACTOR   = 3.0
 CONTOUR_GUARDRAIL_MIN_MRAD = 2.0
 CONTOUR_EMPTY_FLUX_EPS     = 1e-6
+
+# Robust aggregation of the per-sample contour loss across a mini-batch, same
+# idea as STAGE1_REDUCTION/STAGE2_REDUCTION/OT_REDUCTION above. Uses
+# robust_reduce_centered rather than robust_reduce_squared: the contour
+# total mixes an unnormalized pixel-mass distance (Coarse), a dimensionless
+# DICE term (Fine) and a metres distance (Gravity) in one weighted sum, so
+# treating it as a squared-metres residual and taking sqrt() of it (what
+# robust_reduce_squared does) has no physical meaning. "l2" (DEFAULT,
+# historical) | "huber" | "soft_l1" | "trimmed"
+CONTOUR_REDUCTION = "l2"
+CONTOUR_REDUCTION_DELTA_STD = 1.5
+
+# ----------------------------------------------------------------------------
+# STAGE2_LOSS="ot": Sinkhorn optimal-transport loss (artist_extensions/ot_loss.py)
+# ----------------------------------------------------------------------------
+# Coarse-to-fine grids and their mixing weights. Dense OT at native 256x256
+# resolution is intractable; 16 supplies a wide, smooth capture range and 32
+# retains more of the spot shape. Add 64 only after profiling memory/runtime.
+OT_GRID_SIZES = (16, 32)
+OT_SCALE_WEIGHTS = (0.6, 0.4)
+# Entropic and marginal-relaxation strengths relative to the target's squared
+# physical diagonal. OT_MASS_REGULARIZATION is the important blocking knob:
+# larger approaches balanced OT; smaller makes discarding blocked mass cheaper.
+OT_EPSILON = 0.02
+OT_MASS_REGULARIZATION = 0.1
+# Sinkhorn fixed-point iterations, run under no_grad (see ot_loss.py for why
+# this is memory-safe: the loss uses the converged dual potentials as
+# constants via the envelope theorem instead of unrolling every iteration
+# through autograd).
+OT_SINKHORN_ITERS = 40
+# Continuous physical anchor. ForwardAimLoss is converted to an approximate
+# reflected-ray landing displacement and normalized by the receiver diagonal,
+# making it comparable to the OT ground cost before mixing.
+OT_FORWARD_AIM_WEIGHT = 0.1
+
+# Robust aggregation of the per-sample OT loss across a mini-batch, same idea
+# as STAGE1_REDUCTION/STAGE2_REDUCTION. Plain mean lets a handful of hard
+# samples dominate: on AA23 it improved the centroid MEAN (5.80 -> 5.41 mrad)
+# while making the MEDIAN worse (3.78 -> 5.01) -- see
+# outputs/new_mapping_function/aa23_loss_comparison/AA23_LOSS_COMPARISON.md.
+# Uses detached robust sample weights derived from the current batch's
+# standardized loss, then averages the original per-sample values. This avoids
+# requiring a cross-run absolute threshold. "l2" | "huber" | "soft_l1" |
+# "trimmed".
+OT_REDUCTION = "l2"
+OT_REDUCTION_DELTA_STD = 1.5   # Huber/soft-L1 transition, in std devs of the batch
+
+# ----------------------------------------------------------------------------
+# STAGE2_LOSS="projection": linear-time projection-and-pyramid image loss
+# ----------------------------------------------------------------------------
+# Three coarse-to-fine views. Runtime and memory are O(sum(scale^2)); there is
+# no pairwise transport matrix and no iterative solve.
+PROJECTION_SCALES = (16, 32, 64)
+PROJECTION_SCALE_WEIGHTS = (0.5, 0.3, 0.2)
+# Pure cumulative horizontal/vertical/diagonal projections, no pixel-pyramid
+# term. An ablation on BA72/BE25/AY36 (2026-09) showed the blended 0.7/0.3
+# version tracks centroid loss almost exactly (the pixel term dilutes the
+# blocking-robust CDF signal); pure projection differentiates more, ties or
+# beats centroid on centroid_mrad on all three heliostats tested, and its
+# late-training gradients are markedly quieter than the blended version's, not
+# noisier — no sign of the instability that sinks pure contour loss. Set below
+# 1.0 to reintroduce the pixel term as a regularizer if projection-only proves
+# under-constrained on a new heliostat/scenario.
+PROJECTION_CDF_WEIGHT = 1.0
+PROJECTION_CDF_DELTA = 0.02
+PROJECTION_PIXEL_DELTA = 0.02
+# Continuous physics anchor, using the same receiver-diagonal-normalized
+# reflected-ray landing approximation as the OT option.
+PROJECTION_FORWARD_AIM_WEIGHT = 0.1
+# Optional robust aggregation across training samples. Start with a plain mean
+# for the cleanest loss comparison; robust modes use detached sample weights.
+PROJECTION_REDUCTION = "l2"
+PROJECTION_REDUCTION_DELTA_STD = 1.5
 
 # ----------------------------------------------------------------------------
 # Aim-point / motor-position formulation  (see CALIBRATION_FORMULATION.md)

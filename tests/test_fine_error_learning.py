@@ -140,6 +140,39 @@ def test_use_flux_ablation(device: torch.device) -> None:
     assert torch.allclose(delta, delta_other_images)
 
 
+def test_query_decoder_batches_queries(device: torch.device) -> None:
+    """One decoder call for Q queries matches Q independent decoder calls."""
+    torch.manual_seed(3)
+    model = _small_model(query_decoder=True).to(device)
+    model.eval()
+    inputs = _random_inputs(1, 8, 8, device)
+    queries = torch.randn(1, 5, fel_data.N_SCALARS, device=device)
+    with torch.no_grad():
+        batched = model.forward_queries(*inputs, queries)
+        separate = torch.cat(
+            [
+                model.forward_queries(*inputs, queries[:, index : index + 1])
+                for index in range(queries.shape[1])
+            ],
+            dim=1,
+        )
+    assert batched.shape == (1, 5, fel_pipeline.N_PARAMS)
+    assert torch.allclose(batched, separate, atol=1e-7)
+
+
+def test_predicted_flux_preprocessing_sequence(device: torch.device) -> None:
+    """Predicted flux is normalized, blurred, and normalized differentiably."""
+    flux = torch.zeros(2, 21, 21, device=device, requires_grad=True)
+    with torch.no_grad():
+        flux[0, 10, 10] = 4.0
+        flux[1, 5, 15] = 2.0
+    processed = fel_pipeline.preprocess_predicted_flux(flux, blur_sigma=2.0)
+    assert torch.allclose(processed.amax(dim=(-2, -1)), torch.ones(2, device=device))
+    assert (processed > 0).sum(dim=(-2, -1)).min() > 1
+    processed.sum().backward()
+    assert flux.grad is not None and torch.isfinite(flux.grad).all()
+
+
 @pytest.mark.skipif(not _GRAD_FILES_PRESENT, reason="AB43 scenario/checkpoint/data not present")
 def test_gradient_flow_end_to_end(device: torch.device) -> None:
     """Forward + focal-spot loss + backward through ARTIST reaches the model."""
