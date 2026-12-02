@@ -1,0 +1,21 @@
+# GPU image for a cluster:  apptainer build blocking-calibration.sif container/apptainer.def
+Bootstrap: docker
+From: python:3.10
+
+%post
+    apt-get update && apt-get install -y --no-install-recommends git libgl1 libglib2.0-0 && rm -rf /var/lib/apt/lists/*
+    pip install --upgrade pip
+    pip install typing_extensions
+    # CUDA build of the torch / torchvision pair used for the paper. Pinning both keeps pip
+    # from combining torch 2.5.1 with a newer torchvision whose compiled operators do not match.
+    pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124
+    pip install numpy==2.2.5 scipy pandas h5py pillow tqdm colorlog pytest
+    # ARTIST and PAINT at the commits the paper was run with
+    pip install "paint-csp @ git+https://github.com/ARTIST-Association/PAINT.git@5c6d78d"
+    pip install "artist-csp @ git+https://github.com/ARTIST-Association/ARTIST.git@d41f94f"
+    # the installs above may pull other versions from PyPI; pin the pair again (last install wins)
+    pip install typing_extensions
+    pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124
+
+%runscript
+    exec python "$@"

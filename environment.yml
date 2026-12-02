@@ -1,0 +1,20 @@
+name: blocking-calibration
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10
+  - pip
+  - numpy=2.2
+  - scipy
+  - pandas
+  - h5py
+  - pillow
+  - tqdm
+  - pytest
+  - pip:
+      - torch==2.5.1
+      - torchvision==0.20.1
+      - colorlog
+      # ARTIST and PAINT at the commits the paper was run with
+      - paint-csp @ git+https://github.com/ARTIST-Association/PAINT.git@5c6d78d
+      - artist-csp @ git+https://github.com/ARTIST-Association/ARTIST.git@d41f94f
