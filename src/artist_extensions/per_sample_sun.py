@@ -43,7 +43,17 @@ class PerSampleSun(Sun):
         )
         self.default_std_mrad = float(default_std_mrad)
         self.row_std_mrad: torch.Tensor | None = None
+        self.table: dict[str, float] | None = None  # {sample_key(sun direction): width mrad}
         self._device = device
+
+    def set_rows_for(self, incident_ray_directions: torch.Tensor) -> None:
+        """Per-row widths looked up in ``table`` for these sun directions, in active-row order
+        (no-op without a table); rows not in the table get the default width."""
+        if not self.table:
+            return
+        from blocking_study.blocking_utils import sample_key
+        rays = incident_ray_directions.reshape(-1, incident_ray_directions.shape[-1])
+        self.set_row_widths([self.table.get(sample_key(r), self.default_std_mrad) for r in rays])
 
     def set_row_widths(self, std_mrad: Sequence[float] | None) -> None:
         """Set the per-row widths [mrad] for the next ray tracer (None: default width for every row)."""

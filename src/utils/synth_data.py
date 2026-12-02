@@ -228,6 +228,9 @@ def _forward_pass(
             device=device,
         )
 
+    _sun = scenario.light_sources.light_source_list[0]
+    if hasattr(_sun, "set_rows_for"):  # PerSampleSun: each photo at its own (window) width
+        _sun.set_rows_for(incident_rays)
     ray_tracer = HeliostatRayTracer(
         scenario=scenario,
         heliostat_group=heliostat_group,

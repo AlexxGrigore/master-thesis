@@ -1,0 +1,5 @@
+# timing: BD73 calibration units
+BD73_worst	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/simulated/timing/BD73/worst/unit_done.json	python run_simulated.py BD73 --tag timing --combine-self --steps calibrate --datasets worst
+BD73_p50	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/simulated/timing/BD73/p50/unit_done.json	python run_simulated.py BD73 --tag timing --combine-self --steps calibrate --datasets p50
+BD73_p10	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/simulated/timing/BD73/p10/unit_done.json	python run_simulated.py BD73 --tag timing --combine-self --steps calibrate --datasets p10
+BD73_clean	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/simulated/timing/BD73/clean/unit_done.json	python run_simulated.py BD73 --tag timing --combine-self --steps calibrate --datasets clean

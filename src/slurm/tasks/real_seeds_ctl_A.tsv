@@ -1,0 +1,26 @@
+# real repeat runs A, seeds 1-5, 5 heliostats
+AB33_A_s1	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed1/no_blocking/AB33/run_meta.json	python run_calibration.py AB33 --mode no_blocking --sun default --seed 1 --no-plots
+AA49_A_s1	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed1/no_blocking/AA49/run_meta.json	python run_calibration.py AA49 --mode no_blocking --sun default --seed 1 --no-plots
+AE36_A_s1	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed1/no_blocking/AE36/run_meta.json	python run_calibration.py AE36 --mode no_blocking --sun default --seed 1 --no-plots
+AD42_A_s1	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed1/no_blocking/AD42/run_meta.json	python run_calibration.py AD42 --mode no_blocking --sun default --seed 1 --no-plots
+AW44_A_s1	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed1/no_blocking/AW44/run_meta.json	python run_calibration.py AW44 --mode no_blocking --sun default --seed 1 --no-plots
+AB33_A_s2	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed2/no_blocking/AB33/run_meta.json	python run_calibration.py AB33 --mode no_blocking --sun default --seed 2 --no-plots
+AA49_A_s2	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed2/no_blocking/AA49/run_meta.json	python run_calibration.py AA49 --mode no_blocking --sun default --seed 2 --no-plots
+AE36_A_s2	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed2/no_blocking/AE36/run_meta.json	python run_calibration.py AE36 --mode no_blocking --sun default --seed 2 --no-plots
+AD42_A_s2	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed2/no_blocking/AD42/run_meta.json	python run_calibration.py AD42 --mode no_blocking --sun default --seed 2 --no-plots
+AW44_A_s2	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed2/no_blocking/AW44/run_meta.json	python run_calibration.py AW44 --mode no_blocking --sun default --seed 2 --no-plots
+AB33_A_s3	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed3/no_blocking/AB33/run_meta.json	python run_calibration.py AB33 --mode no_blocking --sun default --seed 3 --no-plots
+AA49_A_s3	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed3/no_blocking/AA49/run_meta.json	python run_calibration.py AA49 --mode no_blocking --sun default --seed 3 --no-plots
+AE36_A_s3	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed3/no_blocking/AE36/run_meta.json	python run_calibration.py AE36 --mode no_blocking --sun default --seed 3 --no-plots
+AD42_A_s3	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed3/no_blocking/AD42/run_meta.json	python run_calibration.py AD42 --mode no_blocking --sun default --seed 3 --no-plots
+AW44_A_s3	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed3/no_blocking/AW44/run_meta.json	python run_calibration.py AW44 --mode no_blocking --sun default --seed 3 --no-plots
+AB33_A_s4	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed4/no_blocking/AB33/run_meta.json	python run_calibration.py AB33 --mode no_blocking --sun default --seed 4 --no-plots
+AA49_A_s4	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed4/no_blocking/AA49/run_meta.json	python run_calibration.py AA49 --mode no_blocking --sun default --seed 4 --no-plots
+AE36_A_s4	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed4/no_blocking/AE36/run_meta.json	python run_calibration.py AE36 --mode no_blocking --sun default --seed 4 --no-plots
+AD42_A_s4	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed4/no_blocking/AD42/run_meta.json	python run_calibration.py AD42 --mode no_blocking --sun default --seed 4 --no-plots
+AW44_A_s4	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed4/no_blocking/AW44/run_meta.json	python run_calibration.py AW44 --mode no_blocking --sun default --seed 4 --no-plots
+AB33_A_s5	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed5/no_blocking/AB33/run_meta.json	python run_calibration.py AB33 --mode no_blocking --sun default --seed 5 --no-plots
+AA49_A_s5	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed5/no_blocking/AA49/run_meta.json	python run_calibration.py AA49 --mode no_blocking --sun default --seed 5 --no-plots
+AE36_A_s5	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed5/no_blocking/AE36/run_meta.json	python run_calibration.py AE36 --mode no_blocking --sun default --seed 5 --no-plots
+AD42_A_s5	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed5/no_blocking/AD42/run_meta.json	python run_calibration.py AD42 --mode no_blocking --sun default --seed 5 --no-plots
+AW44_A_s5	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_seed5/no_blocking/AW44/run_meta.json	python run_calibration.py AW44 --mode no_blocking --sun default --seed 5 --no-plots
