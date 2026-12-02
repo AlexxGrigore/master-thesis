@@ -1,23 +1,19 @@
-"""Central paths and environment detection for the whole project.
+"""Central paths for the whole project.
 
-Every script gets its file locations from here, so the same code runs unchanged on
-the laptop and on the TU Delft DAIC cluster. Nothing else in ``src/`` should hard-code
-an absolute path or look at ``--daic``.
-
-Environment selection
----------------------
-1. ``THESIS_ENV=local`` or ``THESIS_ENV=daic`` in the environment forces a choice.
-2. Otherwise the cluster is detected by the presence of its bulk-storage mount
-   (``/tudelft.net/...``), which exists on DAIC compute and login nodes only.
+Every script gets its file locations from here, so the same code runs unchanged on a
+laptop and on a cluster. Nothing else in ``src/`` hard-codes an absolute path.
 
 Layout
 ------
-``REPO_ROOT``   the checkout (``master-thesis/``); resolved from this file, so it is
-                the clone directory on both machines.
-``DATA_ROOT``   PAINT data. Local: ``REPO_ROOT/datasets``. DAIC: the umbrella share,
-                because the home directory is small.
-``OUTPUT_ROOT`` run outputs. Local: ``REPO_ROOT/outputs``. DAIC: umbrella share.
-Scenarios live under ``REPO_ROOT/scenarios`` on both machines.
+``REPO_ROOT``     the checkout (``master-thesis/``), resolved from this file.
+``DATA_ROOT``     PAINT data and simulated datasets. ``$THESIS_DATA_ROOT``, default
+                  ``REPO_ROOT/datasets``.
+``OUTPUT_ROOT``   run outputs. ``$THESIS_OUTPUT_ROOT``, default ``REPO_ROOT/outputs``.
+``SCENARIO_ROOT`` scenario HDF5 files. ``$THESIS_SCENARIO_ROOT``, default
+                  ``REPO_ROOT/scenarios``.
+
+Point the three variables at a large shared disk when the checkout lives on a small one
+(a cluster home directory, say).
 """
 
 from __future__ import annotations
@@ -26,32 +22,21 @@ import os
 import pathlib
 
 # ---------------------------------------------------------------------------
-# Environment
-# ---------------------------------------------------------------------------
-
-DAIC_UMBRELLA = pathlib.Path("/tudelft.net/staff-umbrella/StudentsCVlab/agrigore")
-
-
-def _detect_env() -> str:
-    forced = os.environ.get("THESIS_ENV", "").strip().lower()
-    if forced in ("local", "daic"):
-        return forced
-    return "daic" if DAIC_UMBRELLA.exists() else "local"
-
-
-ENV: str = _detect_env()
-ON_DAIC: bool = ENV == "daic"
-
-# ---------------------------------------------------------------------------
 # Roots
 # ---------------------------------------------------------------------------
 
 SRC_DIR = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = SRC_DIR.parent
 
-DATA_ROOT = DAIC_UMBRELLA / "datasets" if ON_DAIC else REPO_ROOT / "datasets"
-OUTPUT_ROOT = DAIC_UMBRELLA / "outputs" if ON_DAIC else REPO_ROOT / "outputs"
-SCENARIO_ROOT = REPO_ROOT / "scenarios"
+
+def _root(variable: str, default: pathlib.Path) -> pathlib.Path:
+    value = os.environ.get(variable, "").strip()
+    return pathlib.Path(value).expanduser() if value else default
+
+
+DATA_ROOT = _root("THESIS_DATA_ROOT", REPO_ROOT / "datasets")
+OUTPUT_ROOT = _root("THESIS_OUTPUT_ROOT", REPO_ROOT / "outputs")
+SCENARIO_ROOT = _root("THESIS_SCENARIO_ROOT", REPO_ROOT / "scenarios")
 
 # ---------------------------------------------------------------------------
 # PAINT data
@@ -89,27 +74,15 @@ NEIGHBOURHOOD_SCENARIO_TEMPLATE = str(
 # analysis rather than dropping them here.
 EXCLUDED_HELIOSTATS: dict[str, str] = {}
 
-# ---------------------------------------------------------------------------
-# Dependencies that live next to the repo
-# ---------------------------------------------------------------------------
-
-# On the laptop PAINT is an editable sibling clone; in the DAIC image it is installed.
-_PAINT_CLONE = REPO_ROOT.parent / "PAINT"
-PAINT_LIBRARY_DIR = _PAINT_CLONE if _PAINT_CLONE.exists() else None
-
-
 # Field blocking screen (blocking_study/screen_field.py): one <id>.json per heliostat with
-# its real blockers and every photo's maximum blocked share. Written on DAIC under
-# OUTPUT_ROOT; the laptop keeps its copy under new_outputs/.
-_SCREEN_DAIC = OUTPUT_ROOT / "blocking_screen"
-_SCREEN_LOCAL = REPO_ROOT / "new_outputs" / "blocking_screen_all" / "json"
-SCREEN_DIR = _SCREEN_DAIC if (ON_DAIC or not _SCREEN_LOCAL.exists()) else _SCREEN_LOCAL
+# its real blockers and every photo's maximum blocked share.
+SCREEN_DIR = OUTPUT_ROOT / "blocking_screen"
 
 # Simulated blocking study (run_simulated.py): datasets under DATA_ROOT, runs under OUTPUT_ROOT.
 SIMULATED_DATA_DIR = DATA_ROOT / "simulated"
 SIMULATED_OUTPUT_DIR = OUTPUT_ROOT / "simulated"
 # Sun windows (data/sun_windows.py): photo -> 30-minute window and simulated true sun width.
-# Built on the laptop (needs the PAINT metadata CSV), copied to DAIC with the datasets.
+# Built once from the PAINT metadata CSV; copy it along with the datasets.
 SUN_WINDOWS_FILE = DATA_ROOT / "sun_windows.json"
 
 
@@ -122,7 +95,6 @@ def describe() -> str:
     """Return a short multi-line summary of the resolved paths (for logs)."""
     return "\n".join(
         [
-            f"environment : {ENV}",
             f"repo root   : {REPO_ROOT}",
             f"data root   : {DATA_ROOT}",
             f"output root : {OUTPUT_ROOT}",

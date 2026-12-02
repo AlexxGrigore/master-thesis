@@ -18,7 +18,6 @@ import json
 import logging
 import math
 import pathlib
-import sys
 import time
 from functools import lru_cache
 
@@ -27,10 +26,7 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-import config as _paths  # noqa: E402  (src/ is on sys.path via the entry point)
 
-if _paths.PAINT_LIBRARY_DIR is not None:
-    sys.path.insert(0, str(_paths.PAINT_LIBRARY_DIR))
 
 from artist.flux import get_center_of_mass
 from artist.geometry import bitmap_coordinates_to_target_coordinates

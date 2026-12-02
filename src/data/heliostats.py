@@ -11,6 +11,7 @@ Usage (from ``src/``)::
     python -m data.heliostats                 # print count and ids
     python -m data.heliostats --check         # also verify scenarios and images
     python -m data.heliostats --write ids.txt # one id per line, for SLURM arrays
+    python -m data.heliostats --blockable --write slurm/blockable.txt   # heliostats with blockable photos
 """
 
 from __future__ import annotations
@@ -46,6 +47,25 @@ def study_heliostats() -> list[str]:
     return sorted(ids - set(paths.EXCLUDED_HELIOSTATS))
 
 
+def blockable_heliostats() -> list[str]:
+    """Return the ids with at least one blockable train photo, most blockable photos first.
+
+    Reads the blocking screen (``config.SCREEN_DIR``, written by
+    ``python -m blocking_study.screen_field``); a photo is blockable when its maximum blocked
+    share reaches ``screen_field.ELIGIBLE_MIN_PCT``.
+    """
+    import json
+
+    from blocking_study.screen_field import eligible_counts
+
+    counts = {}
+    for file in paths.SCREEN_DIR.glob("*.json"):
+        n_train = eligible_counts(json.loads(file.read_text()))["train"]
+        if n_train:
+            counts[file.stem] = n_train
+    return sorted(counts, key=lambda hid: (-counts[hid], hid))
+
+
 def samples_per_split(heliostat_id: str) -> dict[str, int]:
     """Count calibration samples of one heliostat per split in the benchmark CSV."""
     counts = {"train": 0, "validation": 0, "test": 0}
@@ -73,11 +93,13 @@ def check(heliostat_ids: list[str]) -> list[str]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="verify scenarios are present")
+    parser.add_argument("--blockable", action="store_true",
+                        help="list the heliostats with blockable train photos (needs the blocking screen)")
     parser.add_argument("--write", type=pathlib.Path, default=None, help="write one id per line")
     args = parser.parse_args()
     print(paths.describe())
-    ids = study_heliostats()
-    print(f"\n{len(ids)} heliostats in the study set")
+    ids = blockable_heliostats() if args.blockable else study_heliostats()
+    print(f"\n{len(ids)} heliostats in the {'blockable' if args.blockable else 'study'} set")
     print(" ".join(ids))
     if args.write:
         args.write.write_text("\n".join(ids) + "\n")

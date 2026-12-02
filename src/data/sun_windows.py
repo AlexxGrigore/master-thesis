@@ -18,8 +18,8 @@ Output ``config.SUN_WINDOWS_FILE`` (JSON)::
              index = position within the heliostat's split (the order the loaders use)
     windows: {window id: {start_utc, n_photos, n_heliostats, start_mrad, direction}}
 
-Timestamps come from the PAINT metadata CSV, which exists on the laptop; build the table there
-and copy the file to DAIC with the datasets.
+Timestamps come from the PAINT metadata CSV (``python -m data.download metadata``). Build the
+table once and keep the file next to the datasets.
 
 Usage (from ``src/``)::  python -m data.sun_windows
 """

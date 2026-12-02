@@ -13,9 +13,6 @@ because it decides where the beam actually goes. Blockers always get ideal surfa
 only their rectangular silhouette is used (`create_blocking_primitives_rectangles_by_index`
 reduces every heliostat to four corner points).
 
-Construction mirrors `src/field_batch_training/build_batch_scenarios.py` and
-`src/one_heliostat_demo/daic_full_field/create_full_field_scenarios.py`.
-
 Usage
 -----
     python build_neighbourhood_scenario.py BE25 AA27

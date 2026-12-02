@@ -1,15 +1,16 @@
 #!/bin/bash
 # Simulated datasets for the field: one array task generates its share of the blockable
 # heliostats, one after another (no packing). Data only: clean, every reachable share
-# p10..p90, worst case, plus the truth; written to DATA_ROOT/simulated/<id>/ on the umbrella
-# share. A heliostat whose plan.json exists is skipped, so a failed task is just resubmitted.
+# p10..p90, worst case, plus the truth; written to DATA_ROOT/simulated/<id>/. A heliostat
+# whose plan.json exists is skipped, so a failed task is just resubmitted. Needs the blocking
+# screen (blocking_study/screen_field.py) and SIF (the container image).
 #
-# Heliostat list: src/slurm/tasks/sim_generate_ids.txt (one id per line, most blockable photos
-# first; write it once with the command below and do not edit it while tasks are pending).
-# Task i takes the heliostats on lines i, i+N, i+2N, ... (N = array size), which spreads the
-# heavy heliostats over the tasks.
+# Heliostat list: src/slurm/blockable.txt (one id per line, most blockable photos first; write
+# it once with the command below and do not edit it while tasks are pending). Task i takes the
+# heliostats on lines i, i+N, i+2N, ... (N = array size), which spreads the heavy heliostats
+# over the tasks.
 #
-#   (in src/) python -c "from slurm.simulated_tasks import blockable_ids; print('\n'.join(blockable_ids()))" > slurm/tasks/sim_generate_ids.txt
+#   (in src/) python -m data.heliostats --blockable --write slurm/blockable.txt
 #   sbatch --array=0-25 src/slurm/simulated_generate.sh
 #   sbatch --array=0 --export=ALL,N_TASKS=26 src/slurm/simulated_generate.sh     # one task of the 26-way split (a test)
 #SBATCH --job-name=simgen
@@ -20,9 +21,9 @@
 #SBATCH --gres=gpu:1
 
 set -uo pipefail
-REPO=${REPO:-/home/nfs/agrigore/projects/githubProjects/master-thesis-blocking}
-SIF=/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/artist-local.sif
-IDS_FILE=${IDS_FILE:-src/slurm/tasks/sim_generate_ids.txt}
+: "${SIF:?set SIF to the container image}"
+REPO=${REPO:-$SLURM_SUBMIT_DIR}
+IDS_FILE=${IDS_FILE:-src/slurm/blockable.txt}
 cd "$REPO"
 mkdir -p logs
 N=${N_TASKS:-${SLURM_ARRAY_TASK_COUNT:?run as an array}}   # N_TASKS: the split, when only some tasks are submitted
@@ -37,7 +38,7 @@ failed=0
 for ((j = I; j < ${#ALL[@]}; j += N)); do
     hid=${ALL[$j]}
     t0=$(date +%s)
-    if apptainer exec --nv --bind /tudelft.net:/tudelft.net "$SIF" \
+    if apptainer exec --nv ${BIND:+--bind "$BIND"} "$SIF" \
             python run_simulated.py "$hid" --steps generate > "$REPO/logs/simgen_${hid}.log" 2>&1; then
         echo "$hid done in $(( $(date +%s) - t0 )) s"
     else

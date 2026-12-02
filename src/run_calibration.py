@@ -21,7 +21,7 @@ Run C do; outputs then go to ``<mode>_window_sun/``. ``default`` keeps the scena
 2.09 mrad sun of the original Runs A and B (outputs in ``<mode>/``). Stage 1 (forward-aim loss)
 traces no rays, so Run A's Stage 1 checkpoint serves both.
 
-All paths come from ``config.py`` so the script runs unchanged locally and on DAIC.
+All paths come from ``config.py`` so the script runs unchanged on a laptop and on a cluster.
 
 Usage (from ``src/``)::
 
@@ -153,7 +153,6 @@ def calibrate(hid: str, out: pathlib.Path, cfg: types.SimpleNamespace, scenario_
             "stage2_param_set": cfg.STAGE2_PARAM_SET,
             "early_stop": {"patience": cfg.EARLY_STOP_PATIENCE, "min_delta_mrad": cfg.EARLY_STOP_MIN_DELTA_MRAD},
             "stopped_epochs": [results.get("stage1_stopped_epoch"), results.get("stage2_stopped_epoch")],
-            "environment": paths.ENV,
             "minutes": round((time.time() - started) / 60, 2),
             "timing": results.get("timing"),
             "convergence": results.get("convergence"),
