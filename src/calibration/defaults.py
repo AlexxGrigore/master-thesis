@@ -6,7 +6,6 @@ Quick-start
 The most commonly changed settings are at the top of each section.
 CLI flags on main.py / run_all.py override any value set here.
 """
-import pathlib
 
 # ============================================================================
 # Paths

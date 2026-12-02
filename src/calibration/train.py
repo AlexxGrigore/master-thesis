@@ -1,27 +1,16 @@
-"""
-Two-stage kinematic reconstruction training for a single heliostat.
+"""Two-stage kinematic calibration of one heliostat.
 
-Direct port of one_heliostat_training_demo.ipynb (Cells 6-31).
+Stage 1 fits the kinematic parameters with the forward-aim loss (no ray tracing), starting
+from the geometric initialisation. Stage 2 refines them with a ray-traced loss on the
+measured flux images: the centroid (``focal_spot``), ``projection`` or the upper
+``contour`` loss. Both stages stop early on the validation error and keep the best epoch.
 
-Stage 1 — AlignmentLoss (motor-position MSE, no ray tracing, fast)
-Stage 2 — FocalSpotLoss (ray-traced centroid MSE, mini-batched)
-
-Saves to output_dir/:
-    results.json               — pre/after-S1/after-S2 mrad metrics
-    perturbations.json         — copy of GT perturbations
-    convergence_history.csv    — epoch, stage, train_loss, val_loss, mrad_train_mean, ...
-    kinematic_parameters.json  — final trained parameter values
-    kinematic_history.json     — per-epoch parameter trajectory
-    metrics_table.txt          — ASCII accuracy table
-    plots/
-        mrad_convergence.png
-        loss_curves.png
-        param_trajectories.png (only when GT perturbations are available)
-        trail_morning.png
-        trail_noon.png
-        trail_afternoon.png
-        test_flux/
-            sample_NNNN.png
+Writes to ``output_dir``:
+    results.json              metrics before training, after Stage 1 and after Stage 2
+    kinematic_parameters.json final parameter deviations
+    stage1_checkpoint.pt      kinematics after Stage 1 (start point for Stage-2 variants)
+    stage2_checkpoint.pt      kinematics after Stage 2
+    stage1_epoch_history.csv, stage2_epoch_history.csv, epoch_log.csv
 """
 
 import csv
@@ -49,6 +38,10 @@ from artist.raytracing.heliostat_ray_tracer import HeliostatRayTracer
 from artist.scenario.scenario import Scenario
 from artist.util import indices
 
+from calibration.geometric_init import (
+    concentrator_normal_from_motors,
+    geometric_init,
+)
 from artist_extensions.contour_loss import (
     ContourExtractor,
     WortbergContourLoss,
@@ -388,104 +381,6 @@ def _load_perturbations(dataset_dir: pathlib.Path, heliostat_id: str, device: to
 
 
 # ---------------------------------------------------------------------------
-# Helpers: visualization utilities
-# ---------------------------------------------------------------------------
-
-def _bitmap_centroid(flux_img: torch.Tensor):
-    """Return (col, row) pixel centroid, or (None, None) if flux is empty."""
-    f    = flux_img.cpu().float().numpy()
-    fsum = f.sum()
-    if fsum < 1e-12:
-        return None, None
-    h, w = f.shape
-    cols = np.arange(w, dtype=np.float32).reshape(1, -1)
-    rows = np.arange(h, dtype=np.float32).reshape(-1, 1)
-    return float((f * cols).sum() / fsum), float((f * rows).sum() / fsum)
-
-
-def _to_norm(flux: torch.Tensor) -> np.ndarray:
-    f    = flux.cpu().float()
-    fmax = f.max()
-    return (f / fmax).numpy() if fmax > 1e-12 else f.numpy()
-
-
-def _intersect_directions_with_target(
-    ray_origins: torch.Tensor,
-    ray_directions: torch.Tensor,
-    scenario,
-    target_indices: torch.Tensor,
-    bitmap_h: int,
-    bitmap_w: int,
-    device,
-):
-    """Intersect rays (origin, direction) with each sample's planar target.
-
-    Returns a list of (col, row) pixel coordinates per sample, or None where the
-    ray is parallel to / points away from the plane (i.e. lands off the target).
-    """
-    planar = scenario.solar_tower.target_areas[indices.planar_target_areas]
-    ti   = target_indices.to(device)
-    ctr  = planar.centers[ti][:, :3]                                  # [N,3]
-    dims = planar.dimensions[ti]
-    w_m  = dims[:, indices.target_dimensions_width]
-    h_m  = dims[:, indices.target_dimensions_height]
-    plane_normal = torch.nn.functional.normalize(planar.normals[ti][:, :3], dim=-1)
-
-    denom = (ray_directions * plane_normal).sum(-1)                   # [N]
-    t     = ((ctr - ray_origins) * plane_normal).sum(-1) / denom
-    hit   = ray_origins + t[:, None] * ray_directions                # [N,3]
-
-    # Planar targets lie in the world x-z plane (e-axis=[1,0,0], u-axis=[0,0,1]),
-    # matching bitmap_coordinates_to_target_coordinates. Invert that linear map.
-    e_norm = 0.5 - (hit[:, 0] - ctr[:, 0]) / w_m
-    u_norm = 0.5 - (hit[:, 2] - ctr[:, 2]) / h_m
-    px_col = e_norm * bitmap_w - 0.5
-    px_row = u_norm * bitmap_h - 0.5
-
-    valid = denom.abs() > 1e-8
-    pixels = []
-    for i in range(px_col.shape[0]):
-        if bool(valid[i]) and bool(torch.isfinite(px_col[i])) and bool(torch.isfinite(px_row[i])):
-            pixels.append((float(px_col[i]), float(px_row[i])))
-        else:
-            pixels.append(None)
-    return pixels
-
-
-def _concentrator_normal_from_motors(kinematic, motor_positions: torch.Tensor, device):
-    """Rigid-body concentrator surface normal for each sample's motor positions,
-    evaluated under the kinematics' CURRENT parameters (no B-spline surface).
-
-    Returns a unit direction tensor [N, 3].
-    """
-    normal_local = torch.tensor([0.0, -1.0, 0.0, 0.0], device=device)
-    orientations = kinematic._compute_orientations_from_motor_positions(
-        motor_positions.to(device), device
-    )
-    return torch.nn.functional.normalize((orientations @ normal_local)[:, :3], dim=-1)
-
-
-def _true_concentrator_normal(
-    ray_origins: torch.Tensor,
-    incident_rays: torch.Tensor,
-    target_centroids: torch.Tensor,
-    device,
-):
-    """The physical mirror normal that reflects the sun onto the GT centroid c_gt.
-
-    Pure geometry (no kinematics, no perturbation values): the normal is the
-    bisector of the direction toward the sun and the direction toward c_gt. By
-    construction of the synthetic data, this equals the true mirror normal at the
-    recorded motors m_c. Returns a unit direction tensor [N, 3].
-    """
-    to_sun    = torch.nn.functional.normalize(-incident_rays[:, :3].to(device), dim=-1)
-    to_target = torch.nn.functional.normalize(
-        target_centroids[:, :3].to(device) - ray_origins, dim=-1
-    )
-    return torch.nn.functional.normalize(to_sun + to_target, dim=-1)
-
-
-# ---------------------------------------------------------------------------
 # Helpers: evaluation
 # ---------------------------------------------------------------------------
 
@@ -508,7 +403,7 @@ def _direction_error_mrad(kinematic, hg, motor_positions, incident_rays,
             kinematic.active_heliostat_positions + torch.cat([rep, pad], dim=1)
         )
         origins = kinematic.active_heliostat_positions[:, :3]
-        normal = _concentrator_normal_from_motors(kinematic, motor_positions, device)
+        normal = concentrator_normal_from_motors(kinematic, motor_positions, device)
         d_in = torch.nn.functional.normalize(incident_rays[:, :3].to(device), dim=-1)
         reflected = torch.nn.functional.normalize(
             d_in - 2 * (d_in * normal).sum(-1, keepdim=True) * normal, dim=-1
@@ -590,7 +485,7 @@ def _true_axis_error_mrad(kinematic, hg, motor_positions, incident_rays,
         d_in = torch.nn.functional.normalize(incident_rays[:, :3].to(device), dim=-1)
 
         def _reflected():
-            n = _concentrator_normal_from_motors(kinematic, motor_positions, device)
+            n = concentrator_normal_from_motors(kinematic, motor_positions, device)
             return torch.nn.functional.normalize(
                 d_in - 2 * (d_in * n).sum(-1, keepdim=True) * n, dim=-1
             )
@@ -615,85 +510,6 @@ def _true_axis_error_mrad(kinematic, hg, motor_positions, incident_rays,
         cross_norm = torch.linalg.cross(a, b, dim=-1).norm(dim=-1)
         dot = (a * b).sum(-1)
         return (torch.atan2(cross_norm, dot) * 1000.0).cpu().numpy()
-
-
-def _geometric_init(kinematic, hg, train_motor_pos, train_rays, train_centroids,
-                    train_active_mask, base_pos_dev, cfg, device):
-    """Seed the Stage-1 orientation parameters from a closed-form mount-misorientation
-    estimate (Kabsch / Wahba), then fit the 4 tilts + 2 phi_0 to reproduce it.
-
-    Rationale (see AA23_METHOD_STUDY.md): for heliostats with a large mount
-    reorientation, a single gradient descent from nominal lands in a wrong local
-    basin. The optimal single rotation ``dR`` mapping the nominal forward normals
-    onto the desired (sun<->c_gt bisector) normals is available in closed form; using
-    it as the start puts Stage 1 in the correct basin deterministically. Stroke /
-    offset / linkage are left at nominal here (orientation-only seed); the main
-    Stage-1 loop then refines everything per config.
-    """
-    ia = indices.actuator_initial_angle
-    is_ = indices.actuator_initial_stroke_length
-
-    def _med_angle(x, y):
-        c = (torch.nn.functional.normalize(x, dim=-1)
-             * torch.nn.functional.normalize(y, dim=-1)).sum(-1).clamp(-1.0, 1.0)
-        return torch.arccos(c).median()
-
-    # Normal clouds at the current (nominal) parameters.
-    with torch.no_grad():
-        hg.activate_heliostats(active_heliostats_mask=train_active_mask, device=device)
-        rep = base_pos_dev.repeat_interleave(train_active_mask, dim=0)
-        pad = torch.zeros(rep.shape[0], 1, device=device)
-        kinematic.active_heliostat_positions = (
-            kinematic.active_heliostat_positions + torch.cat([rep, pad], dim=1)
-        )
-        origins = kinematic.active_heliostat_positions[:, :3]
-        a = _concentrator_normal_from_motors(kinematic, train_motor_pos, device)
-        b = _true_concentrator_normal(origins, train_rays, train_centroids, device)
-
-        # Kabsch: rotation R minimizing sum||b_i - R a_i||^2.
-        Hm = a.T @ b
-        U, S, Vt = torch.linalg.svd(Hm)
-        d = torch.sign(torch.det(Vt.T @ U.T))
-        R = Vt.T @ torch.diag(torch.tensor([1.0, 1.0, float(d)], device=device)) @ U.T
-        if _med_angle(a @ R, b) < _med_angle(a @ R.T, b):
-            R = R.T
-        t_target = torch.nn.functional.normalize(a @ R.T, dim=-1)
-        dR_angle = torch.arccos(((torch.trace(R) - 1) / 2).clamp(-1.0, 1.0)).item()
-
-    # Fit the orientation params (rotation tilts + phi_0) to reproduce t_target.
-    b_rot = getattr(cfg, "_BOUND_ROTATION_TRAIN_RAD", 0.5)
-    b_ang = getattr(cfg, "_BOUND_ACTUATOR_ANGLE_TRAIN_RAD", 0.5)
-    angle0 = kinematic.actuators.optimizable_parameters[:, ia, :].detach().clone()
-    stroke0 = kinematic.actuators.optimizable_parameters[:, is_, :].detach().clone()
-    opt = torch.optim.Adam(
-        [
-            {"params": kinematic.rotation_deviation_parameters, "lr": getattr(cfg, "GEOMETRIC_INIT_LR", 3e-3)},
-            {"params": kinematic.actuators.optimizable_parameters, "lr": getattr(cfg, "GEOMETRIC_INIT_LR", 3e-3)},
-        ],
-        lr=getattr(cfg, "GEOMETRIC_INIT_LR", 3e-3),
-    )
-    for _ in range(int(getattr(cfg, "GEOMETRIC_INIT_EPOCHS", 200))):
-        opt.zero_grad()
-        hg.activate_heliostats(active_heliostats_mask=train_active_mask, device=device)
-        nfwd = _concentrator_normal_from_motors(kinematic, train_motor_pos, device)
-        loss = ((nfwd - t_target) ** 2).sum(-1).mean()
-        loss.backward()
-        opt.step()
-        with torch.no_grad():
-            # Orientation-only seed: keep stroke at nominal, clamp to bounds.
-            kinematic.actuators.optimizable_parameters.data[:, is_, :] = stroke0
-            kinematic.rotation_deviation_parameters.data.clamp_(-b_rot, b_rot)
-            kinematic.actuators.optimizable_parameters.data[:, ia, :].clamp_(
-                angle0 - b_ang, angle0 + b_ang
-            )
-    with torch.no_grad():
-        resid = _med_angle(
-            _concentrator_normal_from_motors(kinematic, train_motor_pos, device), t_target
-        ).item()
-    log.info(
-        f"Geometric init: dR angle = {dR_angle * 1000:.0f} mrad  |  "
-        f"seed normal residual = {resid * 1000:.1f} mrad"
-    )
 
 
 def _blocker_target_override(cfg, scenario) -> int | None:
@@ -1019,10 +835,6 @@ def _build_s2_optimizer(kinematic, cfg):
     return opt, sched
 
 
-# ---------------------------------------------------------------------------
-# Plotting
-# ---------------------------------------------------------------------------
-
 def run(
     heliostat_id: str,
     dataset_dir: pathlib.Path | str,
@@ -1288,7 +1100,7 @@ def run(
     if (getattr(cfg, "GEOMETRIC_INIT", False)
             and getattr(cfg, "STAGE1_LOSS", "forward_aim") == "forward_aim"
             and stage1_checkpoint is None):
-        _geometric_init(
+        geometric_init(
             kinematic, hg, train_motor_pos, train_rays, train_centroids,
             train_active_mask, _current_base_pos(), cfg, device,
         )
@@ -1558,40 +1370,18 @@ def run(
         )
 
     # ------------------------------------------------------------------ #
-    # 8. Stage 2 — FocalSpotLoss                                          #
+    # 8. Stage 2 — focal spot / projection / contour loss                 #
     # ------------------------------------------------------------------ #
     stage2_history:     list[float] = []
     stage2_val_history: list[float] = []
     stage2_lr_history:  list[float] = []
     stage2_lr_drop_epochs: list[int] = []
-    stage2_comp_history: list[dict] = []   # contour mode: per-epoch term components
 
     _s2_loss_type = getattr(cfg, "STAGE2_LOSS", "focal_spot")
-    _s2_hybrid    = (_s2_loss_type == "hybrid")
-    # "hybrid" reuses ALL of the contour-mode scaffolding below (extractor,
-    # GT contour precompute, guardrail, empty-flux rescue) -- only the loss
-    # object constructed inside that scaffolding differs.
-    _s2_contour   = _s2_loss_type in ("contour", "hybrid")
-    # "pixel": sum-normalized whole-image MSE against the real GT flux bitmap
-    # (not just its centroid). Reuses the empty-flux rescue but not the
-    # contour extractor/guardrail -- see pixel_loss_fn below.
-    _s2_pixel     = _s2_loss_type == "pixel"
-    # "pixel_hybrid": 50/50 (by MAGNITUDE, not raw units) blend of focal_spot
-    # (squared metres) and pixel (squared normalized-pixel-intensity) -- see
-    # pixel_hybrid_loss_fn below for the scale-normalization.
-    _s2_pixel_hybrid = _s2_loss_type == "pixel_hybrid"
-    # "ot": entropic Sinkhorn optimal-transport distance between the (coarse-
-    # grid-downsampled) predicted and measured flux distributions -- see
-    # artist_extensions/ot_loss.py. Reuses the empty-flux rescue, no guardrail.
-    _s2_ot        = _s2_loss_type == "ot"
-    # "projection": linear-time multi-scale cumulative projections plus a
-    # robust image pyramid. No transport matrix or iterative solver.
+    if _s2_loss_type not in ("focal_spot", "projection", "contour"):
+        raise ValueError(f"STAGE2_LOSS must be focal_spot, projection or contour, got {_s2_loss_type!r}")
+    _s2_contour = _s2_loss_type == "contour"
     _s2_projection = _s2_loss_type == "projection"
-    # "com_vector": Wortberg's "Conventional 2" objective -- cosine similarity
-    # between the predicted and measured COM-VECTORS, squared against 1. Same
-    # ray-traced centroid as focal_spot, compared in angle instead of metres.
-    # Kept separate from focal_spot so a run can reproduce his baseline exactly.
-    _s2_com_vector = _s2_loss_type == "com_vector"
 
     optimizer_s2, scheduler_s2 = _build_s2_optimizer(kinematic, cfg)
     # Focal-spot loss against the parsed ground-truth centroids c_gt (UTIS).
@@ -1908,7 +1698,7 @@ def run(
             sample_idx = ray_tracer.get_sampler_indices()
             weight = mb_size / N_TRAIN
             # Peak-normalize/blur the RAW predicted flux for every image-based
-            # Stage-2 loss (focal_spot, contour, pixel(_hybrid), ot) -- the same
+            # Stage-2 loss (focal_spot, contour, projection) -- the same
             # preprocessing, applied once, so all of them see an identically
             # conditioned prediction. The empty-flux rescue below still checks
             # the RAW `flux` sum: normalizing rescales an all-zero image to
@@ -2011,10 +1801,9 @@ def run(
                     )
                     lps = torch.where(empty, lps_align, lps)
             # robust_reduce_squared (focal_spot) needs a squared-metres
-            # residual with a physical zero; contour/ot get their own
-            # centered reduction (robust_reduce_centered, see above);
-            # pixel/pixel_hybrid and the guardrail's ForwardAimLoss
-            # fallback keep a plain mean (unchanged historical behavior).
+            # residual with a physical zero; contour and projection get their own
+            # centered reduction (robust_reduce_centered, see above); the guardrail's
+            # ForwardAimLoss fallback keeps a plain mean.
             if _guard_this_epoch:
                 _reduced = lps.mean()
             elif _s2_contour:
