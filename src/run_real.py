@@ -201,11 +201,11 @@ def step_calibrate(hid: str, args: argparse.Namespace) -> dict:
     blocking_utils.PER_SAMPLE_BLOCKERS = table
     try:
         if table:
-            m = run_calibration.calibrate(hid, out, cfg, _scenario(hid), meta=meta, make_plots=not args.no_plots,
+            m = run_calibration.calibrate(hid, out, cfg, _scenario(hid), meta=meta,
                                           blocking=True, stage1_checkpoint=ckpt)
         else:  # nothing to model: blocking on would change nothing; train as Run A's Stage 2 would
             meta["note"] = "no photo with fitted tilts: blocking off"
-            m = run_calibration.calibrate(hid, out, cfg, _scenario(hid), meta=meta, make_plots=not args.no_plots,
+            m = run_calibration.calibrate(hid, out, cfg, _scenario(hid), meta=meta,
                                           stage1_checkpoint=ckpt)
     finally:
         blocking_utils.PER_SAMPLE_BLOCKERS = None
@@ -230,7 +230,6 @@ def main() -> None:
     parser.add_argument("--patience", type=int, default=50)
     parser.add_argument("--min-delta", type=float, default=0.1)
     parser.add_argument("--smoke-test", action="store_true", help="tiny fits/epochs, smoke Run A checkpoint")
-    parser.add_argument("--no-plots", action="store_true")
     parser.add_argument("--run-tag", default="", help="rerun family (calibrate only), outputs <experiment>_<tag>")
     parser.add_argument("--seed", type=int, default=0,
                         help="repeat run: another Stage 2 ray-sampling draw, reusing the original fits (calibrate only)")

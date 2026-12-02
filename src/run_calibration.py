@@ -102,7 +102,7 @@ def build_config(args: argparse.Namespace) -> types.SimpleNamespace:
 
 
 def calibrate(hid: str, out: pathlib.Path, cfg: types.SimpleNamespace, scenario_path: pathlib.Path,
-              dataset_dir: pathlib.Path | None = None, meta: dict | None = None, make_plots: bool = False,
+              dataset_dir: pathlib.Path | None = None, meta: dict | None = None,
               **train_kwargs) -> dict:
     """Run the two-stage calibration of one heliostat and write ``out/run_meta.json``.
 
@@ -140,7 +140,6 @@ def calibrate(hid: str, out: pathlib.Path, cfg: types.SimpleNamespace, scenario_
                 device=ddp[_const.device],
                 scenario_path=scenario_path,
                 skip_stage2=False,
-                make_plots=make_plots,
                 **train_kwargs,
             )
         full = {
@@ -188,7 +187,6 @@ def main() -> None:
                         help="per_photo: each photo at its own estimated width (default since 2026-11-22); "
                              "window: its window's shared width; default: 2.09 mrad")
     parser.add_argument("--smoke-test", action="store_true", help="tiny epochs/rays, wiring check only")
-    parser.add_argument("--no-plots", action="store_true")
     parser.add_argument("--seed", type=int, default=0,
                         help="repeat run: another Stage 2 ray-sampling draw, from the original Run A Stage 1 "
                              "checkpoint, written to <experiment>_seed<N> (0 = the original runs)")
@@ -239,7 +237,7 @@ def main() -> None:
         )
         log.info(f"flat neighbours: {len(blockers)} blockers {blockers}, tilt 1.0")
 
-    calibrate(hid, out, cfg, scenario_path, make_plots=not args.no_plots,
+    calibrate(hid, out, cfg, scenario_path,
               meta={"mode": args.mode, "sun": args.sun, "smoke_test": args.smoke_test, "seed": args.seed, "run_tag": args.run_tag}, **kwargs)
 
 
