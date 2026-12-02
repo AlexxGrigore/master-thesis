@@ -95,3 +95,7 @@ The calibration of the whole field runs as SLURM job arrays, one task per helios
 ```bash
 pytest tests
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE).
