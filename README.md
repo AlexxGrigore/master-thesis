@@ -1,5 +1,7 @@
 # Blocking-aware heliostat calibration
 
+**Paper:** link coming soon.
+
 Code for calibrating the kinematics of a heliostat from calibration photos when neighbouring
 heliostats partly block the reflected light. It builds on
 [ARTIST](https://github.com/ARTIST-Association/ARTIST) (differentiable ray tracer) and the
