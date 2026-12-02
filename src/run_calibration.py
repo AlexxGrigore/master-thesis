@@ -139,7 +139,6 @@ def calibrate(hid: str, out: pathlib.Path, cfg: types.SimpleNamespace, scenario_
                 cfg=cfg,
                 device=ddp[_const.device],
                 scenario_path=scenario_path,
-                
                 **train_kwargs,
             )
         full = {

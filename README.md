@@ -95,8 +95,20 @@ The calibration of the whole field runs as SLURM job arrays, one task per helios
 ## Tests
 
 ```bash
-pytest tests
+pytest                      # everything; tests that need data skip themselves
+pytest -m "not slow"        # skip the short end-to-end calibrations
 ```
+
+| File | Checks |
+|---|---|
+| `tests/test_environment.py` | Python and torch versions, ARTIST and PAINT import, every pipeline module imports |
+| `tests/test_config.py` | path roots and environment variables, defaults, blocker-screen thresholds |
+| `tests/test_data_layout.py` | the downloaded data: 50/20/20 split, calibration items, properties, tower file |
+| `tests/test_calibration_smoke.py` | a short calibration of BA72 with each Stage 2 loss and with neighbours flat: files written, errors finite, Stage 1 beats the uncalibrated model |
+| `tests/test_projection_loss.py`, `tests/test_contour_audit.py` | the projection and contour losses |
+
+After setting up, `pytest` is the quickest way to see whether the environment, the data and the
+calibration all work.
 
 ## License
 
