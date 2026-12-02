@@ -1,22 +1,27 @@
-paint_dataset/
+# data and results (large, produced by the pipeline)
+datasets/
 scenarios/
-*.png
-*.h5
-tutorial/paint_dataset/
-src/paint_benchmarks/
-src/paint_benchmarks-old/
-datasets/*
-outputs/*
-src/paint_files/*
-logs/*
-**/__pycache__/
-**/*.pyc
-**/*.pyo
-src/runtime_log.txt
-/mathias_results
-
+outputs/
 new_outputs/
+logs/
+*.h5
+*.npz
+*.pt
+*.sif
+
+# working files
+paper/
+presentation/
+.idea/
 .claude/
 **/.DS_Store
+**/__pycache__/
+**/*.pyc
 **/runtime_log.txt
-*.npz
+.pytest_cache/
+
+# leftovers of the experiment tree (kept on the experiments branch)
+mathias_results/
+old_src/
+old_experiments/
+*.png

@@ -1,15 +1,14 @@
-"""
-artist_extensions
-=================
-Custom extensions to the ARTIST ray-tracing library for the Master Thesis experiments.
+"""Extensions of ARTIST used by the calibration pipeline.
 
-This package contains subclasses and utilities that override or augment ARTIST
-behaviour without modifying the ARTIST source.  All changes are confined here so
-that the ARTIST library itself remains an unmodified dependency.
+ARTIST itself is never modified. This package holds the losses and the per-photo sun
+that the pipeline adds on top of it:
 
-Modules
--------
-kinematic_reconstructors
-    Custom KinematicReconstructor variants with experiment-specific parameter
-    selection and deviation bounds.
+contour_loss
+    Upper-contour loss.
+projection_loss
+    Multi-scale projection loss.
+loss_functions_ext
+    Forward-aim loss (Stage 1) and the robust reductions.
+per_sample_sun
+    A sun whose width is set per photo.
 """

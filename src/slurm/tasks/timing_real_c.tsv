@@ -1,5 +1,0 @@
-# real Run C, stage all, 4 heliostats
-BA72_c	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration/score_tilts/BA72/run_meta.json	python run_real.py BA72 --no-plots
-AE23_c	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration/score_tilts/AE23/run_meta.json	python run_real.py AE23 --no-plots
-AA23_c	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration/score_tilts/AA23/run_meta.json	python run_real.py AA23 --no-plots
-AA28_c	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration/score_tilts/AA28/run_meta.json	python run_real.py AA28 --no-plots

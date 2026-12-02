@@ -1,2 +1,0 @@
-# then Run C test
-BA72_C_test	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/blocking_calibration_pptest/score_tilts_photo_sun/BA72/run_meta.json	python run_real.py BA72 --steps calibrate --patience 0 --stage2-epochs 3 --run-tag pptest --no-plots

@@ -1,2 +1,0 @@
-# test: AA23 curves, 2 photos per source
-AA23_curvetest	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/simulated/AA23/curvetest_done	python run_simulated.py AA23 --steps curves --max-fits 2

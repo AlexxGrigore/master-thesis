@@ -1,5 +1,0 @@
-# timing: BD73 fits, 4 parts
-BD73_fit0of4	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/simulated/timing/BD73/fits/part_0of4.done	python run_simulated.py BD73 --tag timing --combine-self --steps fit --fit-part 0/4
-BD73_fit1of4	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/simulated/timing/BD73/fits/part_1of4.done	python run_simulated.py BD73 --tag timing --combine-self --steps fit --fit-part 1/4
-BD73_fit2of4	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/simulated/timing/BD73/fits/part_2of4.done	python run_simulated.py BD73 --tag timing --combine-self --steps fit --fit-part 2/4
-BD73_fit3of4	/tudelft.net/staff-umbrella/StudentsCVlab/agrigore/outputs/simulated/timing/BD73/fits/part_3of4.done	python run_simulated.py BD73 --tag timing --combine-self --steps fit --fit-part 3/4
