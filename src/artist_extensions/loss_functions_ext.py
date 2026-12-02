@@ -13,12 +13,9 @@ class ForwardAimLoss:
     the sun and toward the observed centroid c_gt. It uses only the forward
     kinematics (``_compute_orientations_from_motor_positions``), never the inverse,
     so it is consistent with the forward model and has its minimum at the true
-    parameters.
-
-    This fixes the motor-position alignment loss, whose inverse map
-    (``incident_ray_directions_to_orientations``) does not invert the rotation
-    deviations and therefore places the loss minimum away from theta* (see
-    STAGE1_ALIGNMENT_LOSS_FINDINGS.md).
+    parameters. A motor-position loss through the inverse map
+    (``incident_ray_directions_to_orientations``) would not, because that map does not
+    invert the rotation deviations and so moves the loss minimum away from the truth.
 
     The optimized per-sample loss is the squared chord distance
     ``||n_fwd - n_desired||^2`` (smooth gradient everywhere — no ``sqrt``/``arccos``

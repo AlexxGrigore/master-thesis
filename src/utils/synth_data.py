@@ -144,7 +144,7 @@ def _forward_pass(
         GENERATION, where the aim-at-centre motors m_c are what we want to record).
       * motor_positions given     → orient directly from those recorded motors m_c
         (the centre-free forward map raytrace(theta, sun, m_c); used for evaluation
-        and training diagnostics). See CALIBRATION_FORMULATION.md.
+        and training diagnostics).
 
     centroids : [N_instances, 4]
     flux      : [N_instances, H, W]  — physical intensity units

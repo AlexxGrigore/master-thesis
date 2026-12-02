@@ -47,13 +47,8 @@ def sample_key(incident_ray_direction: torch.Tensor) -> str:
 def apply_stage1_checkpoint(kinematic, checkpoint_path, heliostat_id: str, device: torch.device) -> None:
     """Overwrite a kinematic's parameters in place with a trained Stage-1 checkpoint.
 
-    Checkpoint format (shared across `all63_stage1/` and `full_field_1277/
-    stage1_only_ideal_surfaces/`): dict with keys `heliostat_id`, `translation`,
-    `rotation`, `act_angle`, `act_offset`, `base_pos`. Used to compare a
-    heliostat's IDEAL nominal kinematics against its TRAINED/recovered ones
-    under otherwise identical conditions (see `project_ba72_blocking_
-    centroid_inversion.md`: the trained-vs-ideal difference can by itself
-    flip a blocking-direction finding).
+    Checkpoint format: dict with keys `heliostat_id`, `translation`, `rotation`, `act_angle`,
+    `act_offset`, `base_pos` (written as ``stage1_checkpoint.pt`` by ``calibration/train.py``).
     """
     ckpt = torch.load(checkpoint_path, map_location=device)
     if ckpt.get("heliostat_id") not in (None, heliostat_id):

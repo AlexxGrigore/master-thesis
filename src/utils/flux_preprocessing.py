@@ -17,8 +17,8 @@ def preprocess_predicted_flux(
     of the Monte-Carlo ray noise, which a Gaussian alone leaves behind: on BA72 the upper-edge
     jitter between two renders of the same scene drops from 1.18 mrad (blur only) to 0.39 mrad
     (2 rounds + sigma 4.5). The sigma/rounds default to a no-op, preserving prior behavior; the
-    loss-comparison runs set them from cfg (see new_outputs/real_image_noise/PREPROC_MATCH.md,
-    where sigma 4.5 matches the roughness of real PAINT flux images).
+    loss-comparison runs set them from cfg (sigma 4.5 matches the roughness of real PAINT flux
+    images).
     """
 
     def peak_normalize(images: torch.Tensor) -> torch.Tensor:

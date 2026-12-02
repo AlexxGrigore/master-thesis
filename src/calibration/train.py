@@ -718,7 +718,7 @@ def _build_s1_optimizer(kinematic, cfg):
     # for that. Use the dedicated S1_ORIENTATION_LR when geometric init is on.
     _geom = getattr(cfg, "GEOMETRIC_INIT", False)
     _rot_lr = getattr(cfg, "S1_ORIENTATION_LR", cfg.BASE_LR) if _geom else cfg.BASE_LR
-    # Mathias's free set with geometric init: orientation + phi_0 + stroke only;
+    # With geometric init, Stage 1 moves orientation + phi_0 + stroke only;
     # freeze translation / base / offset / pivot (LR 0) so they can't shift the
     # ray-traced landing without improving pointing.
     _orient_only = _geom and getattr(cfg, "GEOMETRIC_INIT_ORIENTATION_ONLY", False)
@@ -859,7 +859,7 @@ def run(
     # 0. Formulation — centre-free, using only the real observables        #
     #    (motors m_c, centroid c_gt). Stage 1 aims at c_gt; Stage 2 and     #
     #    eval orient from m_c. The receiver centre is never used as an aim   #
-    #    point. See CALIBRATION_FORMULATION.md.                             #
+    #    point.                                                            #
     # ------------------------------------------------------------------ #
     log.info("Centre-free formulation: Stage 1 aims at c_gt, Stage 2/eval orient from m_c.")
 
@@ -1560,7 +1560,7 @@ def run(
 
     # Forward map for Stage 2: orient the heliostat from the recorded motor
     # positions m_c and let the optics decide where the beam lands (compared
-    # against c_gt). See CALIBRATION_FORMULATION.md.
+    # against c_gt).
     def _s2_align(mb_active, mb_motor_pos):
         hg.align_surfaces_with_motor_positions(
             motor_positions=mb_motor_pos,

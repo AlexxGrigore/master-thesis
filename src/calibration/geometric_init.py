@@ -55,7 +55,7 @@ def geometric_init(kinematic, hg, train_motor_pos, train_rays, train_centroids,
     """Seed the Stage-1 orientation parameters from a closed-form mount-misorientation
     estimate (Kabsch / Wahba), then fit the 4 tilts + 2 phi_0 to reproduce it.
 
-    Rationale (see AA23_METHOD_STUDY.md): for heliostats with a large mount
+    Rationale: for heliostats with a large mount
     reorientation, a single gradient descent from nominal lands in a wrong local
     basin. The optimal single rotation ``dR`` mapping the nominal forward normals
     onto the desired (sun<->c_gt bisector) normals is available in closed form; using
