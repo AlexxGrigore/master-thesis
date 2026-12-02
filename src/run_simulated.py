@@ -400,8 +400,6 @@ def _sun_table(h: Heliostat, name: str, plan: dict) -> dict[str, float]:
               if (h.out / "curves" / f"{s}.json").exists()}
     sun_of = photo_suns(h, curves)
     src_of = {t["k"]: t["source"] for t in h.truth(name)}
-    pool = h.data / "pool" / "clean"
-    n_val = sum(1 for _ in (pool / "val").iterdir())
     table = {}
     for split in ("train", "val", "test"):
         for d in sorted((h.dataset(name) / split / h.hid).iterdir()):
