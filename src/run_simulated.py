@@ -1,7 +1,7 @@
 """Simulated blocking study of ONE heliostat: datasets, scores and tilt fits, calibration arms.
 
-The unit of the simulated large-scale runs (one process per heliostat, several per GPU via
-``slurm/run_pack.py``). Every step leaves its own result file and is skipped on a rerun, so
+The unit of the simulated large-scale runs (one process per heliostat).
+Every step leaves its own result file and is skipped on a rerun, so
 a job killed at its time limit continues where it stopped.
 
 Two passes, with one field-wide step between them (the sun width is shared by every photo of
