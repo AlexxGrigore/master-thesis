@@ -3,10 +3,12 @@
 A light version of the per-photo screen used for the paper's four heliostats. For every
 calibration photo of a heliostat (all splits, real sun positions):
 
-1. every neighbour in the beam's cone is tilted on its own from upright (0) to horizontal (1)
-   while the others point at the receiver; its extra blocked light over that baseline is kept;
-2. a neighbour is a *real blocker* if it removes at least ``MIN_PCT`` of the light at some
-   tilt on at least one photo;
+1. every neighbour in the beam's cone is tilted on its own from upright (0) to horizontal (1);
+   its extra blocked light over a baseline is kept. With ``--rule flat`` (the default, as in
+   the paper) all other neighbours lie flat in the baseline; with ``--rule receiver`` they
+   point at the receiver;
+2. a neighbour is a *real blocker* if its extra light reaches ``MIN_PCT[rule]`` (5 % for
+   ``flat``, 1 % for ``receiver``) at some tilt on at least one photo;
 3. all real blockers are then tilted together over a small grid to get each photo's maximum
    blocked share, and stowed together (tilt 1) to check that nothing else blocks.
 
@@ -41,7 +43,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import config as paths  # noqa: E402
 
-MIN_PCT = 1.0
+MIN_PCT = {"flat": 5.0, "receiver": 1.0}  # real-blocker threshold per baseline rule
+DEFAULT_RULE = "flat"
 ELIGIBLE_MIN_PCT = 5.0  # was 15.0 until 2026-11-11
 SWEEP_TILTS = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
 TOGETHER_TILTS = (0.0, 0.2, 0.4, 0.6)
@@ -57,7 +60,8 @@ def eligible_counts(result: dict, min_pct: float = ELIGIBLE_MIN_PCT) -> dict[str
     return counts
 
 
-def screen(hid: str, device, surface_points: int, rays: int, sun_mrad: float) -> dict:
+def screen(hid: str, device, surface_points: int, rays: int, sun_mrad: float,
+           rule: str = DEFAULT_RULE) -> dict:
     """Return the screening result of one heliostat."""
     from blocking_study.world import PhotoWorld
 
@@ -67,16 +71,19 @@ def screen(hid: str, device, surface_points: int, rays: int, sun_mrad: float) ->
     per: dict[str, list[float]] = {}      # best extra share over the sweep, per photo
     upright: dict[str, list[float]] = {}  # extra share at tilt 0 only
     baseline, cone_sizes = [], []
+    others = [r for r in range(len(names)) if r != world.hel_idx]
     for i in range(world.n_photos):
         base = world.blocked_fraction(i, {})
         baseline.append(base)
         rows = world.blockers(i)
         cone_sizes.append(len(rows))
+        flat = {r: 1.0 for r in others} if rule == "flat" else {}
+        ref = world.blocked_fraction(i, flat) if rule == "flat" else base
         for row in rows:
-            extra = {t: max(0.0, world.blocked_fraction(i, {row: t}) - base) for t in SWEEP_TILTS}
+            extra = {t: max(0.0, world.blocked_fraction(i, {**flat, row: t}) - ref) for t in SWEEP_TILTS}
             per.setdefault(names[row], []).append(max(extra.values()))
             upright.setdefault(names[row], []).append(extra[0.0])
-    real = sorted(n for n, v in per.items() if max(v) >= MIN_PCT)
+    real = sorted(n for n, v in per.items() if max(v) >= MIN_PCT[rule])
     real_rows = [names.index(n) for n in real]
 
     max_per_photo, stowed = [], []
@@ -94,11 +101,11 @@ def screen(hid: str, device, surface_points: int, rays: int, sun_mrad: float) ->
     eligible = {s: int(((mx >= ELIGIBLE_MIN_PCT) & (split == s)).sum()) for s in ("train", "validation", "test")}
     n_split = {s: int((split == s).sum()) for s in ("train", "validation", "test")}
     return {
-        "heliostat": hid, "sun_mrad": sun_mrad, "surface_points": surface_points, "rays": rays,
+        "heliostat": hid, "rule": rule, "sun_mrad": sun_mrad, "surface_points": surface_points, "rays": rays,
         "n_photos": world.n_photos, "n_per_split": n_split,
         "real_blockers": real,
         "candidates": {n: {"max_pct": float(max(v)), "mean_pct": float(np.mean(v)),
-                           "max_pct_upright": float(max(upright[n])), "photos_blocking": int(sum(x >= MIN_PCT for x in v)),
+                           "max_pct_upright": float(max(upright[n])), "photos_blocking": int(sum(x >= MIN_PCT[rule] for x in v)),
                            "n": len(v)} for n, v in per.items()},
         "pointing_baseline_pct": {"mean": float(np.mean(baseline)), "max": float(np.max(baseline))},
         "blockers_stowed_pct": {"mean": float(np.mean(stowed)), "max": float(np.max(stowed))},
@@ -120,6 +127,8 @@ def main() -> None:
     parser.add_argument("--of", type=int, default=1, help="split the list into this many shards")
     parser.add_argument("--points", type=int, default=25, help="surface points per facet side")
     parser.add_argument("--rays", type=int, default=3)
+    parser.add_argument("--rule", choices=("flat", "receiver"), default=DEFAULT_RULE,
+                        help="baseline of the blocker test: others flat (paper) or aimed at the receiver")
     parser.add_argument("--sun-mrad", type=float, default=3.5)
     parser.add_argument("--out", type=pathlib.Path, default=None)
     parser.add_argument("--force", action="store_true")
@@ -142,7 +151,7 @@ def main() -> None:
         if target.exists() and not args.force:
             print(f"{hid} done, skipping", flush=True)
             continue
-        result = screen(hid, device, args.points, args.rays, args.sun_mrad)
+        result = screen(hid, device, args.points, args.rays, args.sun_mrad, args.rule)
         target.write_text(json.dumps(result, indent=1))
         m = result["max_per_photo_pct"]
         print(f"{hid}: blockers {result['real_blockers']}  max {m['max']:.1f}%  "
