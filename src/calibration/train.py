@@ -243,33 +243,14 @@ def _paint_mapping_by_id(
 
 def _load_fixed_split_real(heliostat_id: str, cfg, hg, scenario, device: torch.device,
                               hel_idx: int = 0, n_hel: int = 1):
-    """Load the benchmark CSV's OWN train/validation/test assignment verbatim.
+    """Load the benchmark CSV's own train / validation / test assignment as it is.
 
-    _pool_and_split() pools all samples and re-derives a NEW split via the PAINT
-    DatasetSplitter, sized by cfg.SPLITTER_TRAIN_SIZE/VAL_SIZE. That is the right
-    thing when the goal is a specific, controlled train size — but it means a
-    benchmark CSV that ALREADY carries a fixed, meaningful split (e.g. the
-    field-wide 50/20/20 CSV) gets silently discarded and replaced with a different
-    one. This function is for when "the dataset has a 50-20-20 split" is supposed to
-    mean "use it", not "recompute one" — e.g. because train_size/val_size defaults
-    (100/50) don't even fit inside a 90-sample-per-heliostat pool.
+    The photos below ``MIN_ACTIVE_PIXEL_PERCENT`` active pixels are dropped, and
+    validation and test are swapped when ``SWAP_VAL_TEST`` is set (PAINT's
+    ``VALIDATION_INDEX`` is the final evaluation set). ``hel_idx`` and ``n_hel`` build a
+    one-hot active mask over the whole group, since the scenario can be a neighbourhood.
 
-    The active-pixel quality filter is still applied per split (a data-quality gate,
-    not a resampling scheme, so keeping it is correct in both modes). The val/test
-    swap is also still applied for consistency with every other result in this
-    project, since this benchmark CSV was built by the same PAINT DatasetSplitter
-    convention (VALIDATION_INDEX = intended final-eval set).
-
-    `hel_idx`/`n_hel` build a proper one-hot active mask across the WHOLE group
-    (not just a size-1 count, which only happens to work for single-heliostat
-    scenarios) -- needed because this dataset's own scenario_path can be a
-    multi-member neighbourhood scenario even when this particular run doesn't
-    use blocking (e.g. Stage 1, which never ray-traces).
-
-    Returns the same 4-tuple shape as _pool_and_split: (train, val, test, None).
-    The 4th slot (pool_rays) is unused downstream even in the _pool_and_split path
-    (dead — verified by grep for `full_train_rays`) so it is returned as None
-    rather than fabricated.
+    Returns ``(train, val, test, None)``.
     """
     min_pct = getattr(cfg, "MIN_ACTIVE_PIXEL_PERCENT", 2.0)
 
@@ -309,21 +290,8 @@ def _load_fixed_split_real(heliostat_id: str, cfg, hg, scenario, device: torch.d
 
 def _load_fixed_split_synthetic(heliostat_id: str, dataset_dir: pathlib.Path, cfg, hg, scenario,
                                   device: torch.device, hel_idx: int = 0, n_hel: int = 1):
-    """Like `_load_fixed_split_real`, but sourced from a pre-generated synthetic
-    `dataset_dir` (train/val/test/{id}/{idx}/...) instead of the real PAINT benchmark.
-
-    For datasets that already carry a specific, meaningful split baked in at
-    generation time (e.g. real sun positions pooled from a fixed 50/20/20 benchmark
-    CSV, as in `generate_occlusion_dataset.py`), honors it verbatim -- no pooling,
-    no DatasetSplitter re-split, so results stay comparable across runs that are
-    only supposed to differ in something else (e.g. injected blocking level).
-
-    `hel_idx`/`n_hel` build a proper one-hot active mask across the WHOLE group
-    (not just a size-1 count, which only happens to work for single-heliostat
-    scenarios) -- needed because this dataset's own scenario_path can be a
-    multi-member neighbourhood scenario even when this particular run doesn't
-    use blocking (e.g. Stage 1, which never ray-traces).
-    """
+    """Like ``_load_fixed_split_real``, but from a simulated dataset directory
+    (``train/val/test/<id>/<idx>/...``) whose split was fixed when it was generated."""
     min_pct = getattr(cfg, "MIN_ACTIVE_PIXEL_PERCENT", 2.0)
 
     def _filter_active(data):
@@ -1344,7 +1312,7 @@ def run(
         log.info(f"Stage 1 done in {t_s1_min:.1f} min. Final loss={stage1_history[-1]:.6f}")
 
         # Full-resolution per-epoch Stage-1 loss/mrad — always written (unlike the
-        # ray-traced trail captures gated behind STAGE1_TRAIL_PLOTS/make_plots),
+        # ray-traced captures),
         # since these arrays are already computed every epoch at zero extra cost
         # (no ray tracing: mrad here is the analytic forward-aim angle). This is
         # what a convergence/LR diagnosis should read, not the sparse trail CSV.
@@ -2091,22 +2059,6 @@ def run(
 
     total_min = (time.time() - t_start) / 60.0
 
-    # Cross-mode evaluation (multi-heliostat neighbourhood scenarios only): the
-    # SAME trained parameters scored with the OPPOSITE blocking setting. This
-    # separates "error the model could not fit" from "bias it never saw (A0) /
-    # never had to absorb (A1)" — the core Experiment-S comparison, at the cost
-    # of one extra test-set forward pass.
-    s2_eval_cross = None
-    if n_hel > 1:
-        s2_eval_cross = _eval_test(
-            scenario, hg,
-            test_rays, test_active_mask, test_target_mask, test_centroids, test_motor_pos,
-            hel_dist_m, cfg, device,
-            f"After Stage 2 (cross: blocking {'on' if not blocking else 'off'})",
-            hel_idx=hel_idx, blocking=not blocking,
-            fixed_tilt_rows=_fixed_tilt_rows, fixed_tilt=_fixed_tilt,
-        )
-
     # ------------------------------------------------------------------ #
     # 9. Save outputs                                                      #
     # ------------------------------------------------------------------ #
@@ -2161,10 +2113,6 @@ def run(
         "pre_training":    _mrad_stats(pre_eval),
         "after_stage1":    _mrad_stats(s1_eval),
         "after_stage2":    _mrad_stats(s2_eval),
-        "after_stage2_cross_blocking": (
-            {"eval_blocking": not blocking, **_mrad_stats(s2_eval_cross)}
-            if s2_eval_cross is not None else None
-        ),
         # Per-sample test errors — kept in JSON so plots (ECDFs, paired A0-vs-A1
         # scatters, per-sample error-vs-blocked-fraction) never need a rerun.
         "per_sample_test": {
@@ -2174,14 +2122,6 @@ def run(
             "s1_direction_mrad":    s1_eval["errs_direction_mrad"].tolist(),
             "s2_centroid_mrad":     s2_eval["errs_centroid_mrad"].tolist(),
             "s2_direction_mrad":    s2_eval["errs_direction_mrad"].tolist(),
-            "s2_cross_centroid_mrad": (
-                s2_eval_cross["errs_centroid_mrad"].tolist()
-                if s2_eval_cross is not None else None
-            ),
-            "s2_cross_direction_mrad": (
-                s2_eval_cross["errs_direction_mrad"].tolist()
-                if s2_eval_cross is not None else None
-            ),
         },
     }
     with open(output_dir / "results.json", "w") as fh:

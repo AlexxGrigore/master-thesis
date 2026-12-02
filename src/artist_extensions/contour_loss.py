@@ -43,7 +43,6 @@ import torch
 import torch.nn.functional as F
 from scipy.ndimage import distance_transform_edt
 
-from artist.flux import get_center_of_mass
 from artist.geometry.coordinates import bitmap_coordinates_to_target_coordinates
 from artist.util import indices
 
@@ -486,85 +485,3 @@ class WortbergContourLoss:
             "gravity": float(gravity.detach().mean()),
         }
         return total, components
-
-
-class HybridFocalContourLoss:
-    """Blend FocalSpotLoss (whole-image centroid) with WortbergContourLoss.
-
-    total = focal_weight * (focal_term / focal_scale) + (1 - focal_weight) * contour_total
-
-    Motivation: the pure contour loss deliberately discards everything but a
-    thin upper rim of the flux image, which is a pure information cost when
-    occlusion is mild (there is nothing in the discarded region to be robust
-    to). This blend keeps the WHOLE image in play via the focal-spot term at
-    all times, and adds the contour term on top purely as an occlusion-
-    robustness supplement, rather than a full replacement — the loss should
-    then track focal-spot when blocking is light and gain contour's
-    robustness only where it's actually needed.
-
-    Parameters
-    ----------
-    contour_loss : WortbergContourLoss
-        The wrapped contour loss (already carries its own beta/gamma and
-        coarse_scale/gravity_scale).
-    focal_weight : float
-        Mixing weight on the focal-spot term, in [0, 1]. 0 reproduces pure
-        WortbergContourLoss; 1 reproduces pure FocalSpotLoss.
-    focal_scale : float
-        Divides the raw focal term (squared metres) before weighting, same
-        normalization purpose as WortbergContourLoss's coarse_scale/
-        gravity_scale — pick a representative magnitude from a prior run so
-        focal_weight is a genuine mixing weight, not swamped by scale.
-    """
-
-    def __init__(
-        self,
-        contour_loss: WortbergContourLoss,
-        focal_weight: float,
-        focal_scale: float = 1.0,
-    ) -> None:
-        if not 0.0 <= focal_weight <= 1.0:
-            raise ValueError("focal_weight must be in [0, 1]")
-        if focal_scale <= 0:
-            raise ValueError("focal_scale must be > 0")
-        self.contour_loss = contour_loss
-        self.focal_weight = focal_weight
-        self.focal_scale = focal_scale
-
-    def __call__(
-        self,
-        prediction: torch.Tensor,
-        gt_contours: torch.Tensor,
-        gt_distance_maps: torch.Tensor,
-        gt_com_enu: torch.Tensor,
-        target_area_indices: torch.Tensor,
-        bitmap_resolution: torch.Tensor,
-        solar_tower,
-        device: torch.device,
-        gt_centroid_full: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Per-sample hybrid loss. ``gt_centroid_full`` (the TRUE, whole-image
-        ground-truth centroid, not the contour-restricted one) is required.
-        """
-        if gt_centroid_full is None:
-            raise ValueError("HybridFocalContourLoss requires gt_centroid_full")
-
-        contour_total, comps = self.contour_loss(
-            prediction, gt_contours, gt_distance_maps, gt_com_enu,
-            target_area_indices, bitmap_resolution, solar_tower, device,
-        )
-
-        bitmap_coords = get_center_of_mass(bitmaps=prediction, device=device)
-        pred_coords = bitmap_coordinates_to_target_coordinates(
-            bitmap_coordinates=bitmap_coords,
-            bitmap_resolution=bitmap_resolution,
-            solar_tower=solar_tower,
-            target_area_indices=target_area_indices,
-            device=device,
-        )
-        focal_raw = ((pred_coords[:, :3] - gt_centroid_full[:, :3]) ** 2).sum(dim=-1)
-        focal_term = focal_raw / self.focal_scale
-
-        total = self.focal_weight * focal_term + (1.0 - self.focal_weight) * contour_total
-        comps["focal"] = float(focal_raw.detach().mean())
-        return total, comps

@@ -402,7 +402,6 @@ def _sun_table(h: Heliostat, name: str, plan: dict) -> dict[str, float]:
     src_of = {t["k"]: t["source"] for t in h.truth(name)}
     pool = h.data / "pool" / "clean"
     n_val = sum(1 for _ in (pool / "val").iterdir())
-    offset = {"train": 0, "val": plan["n_train"], "test": plan["n_train"] + n_val}
     table = {}
     for split in ("train", "val", "test"):
         for d in sorted((h.dataset(name) / split / h.hid).iterdir()):

@@ -28,7 +28,6 @@ import argparse
 import json
 import logging
 import pathlib
-import sys
 import time
 
 import torch
